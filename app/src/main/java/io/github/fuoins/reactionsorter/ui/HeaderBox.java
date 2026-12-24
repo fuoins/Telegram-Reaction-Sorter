@@ -270,29 +270,41 @@ public final class HeaderBox {
             int centerInDecor;
             int barLeft = 0;
             int barRight = screenW;
-
-            boolean haveTitle = usable(area.title, dLoc, screenH);
-            if (haveTitle) {
-                area.title.getLocationOnScreen(vLoc);
-                int top = vLoc[1] - dLoc[1];
-                int bottom = top + area.title.getHeight();
-                if (usable(area.subtitle, dLoc, screenH)) {
-                    area.subtitle.getLocationOnScreen(vLoc);
-                    int subTop = vLoc[1] - dLoc[1];
-                    if (subTop >= top - 4) bottom = Math.max(bottom, subTop + area.subtitle.getHeight());
-                }
-                centerInDecor = (top + bottom) / 2;
-            } else {
-                // No title text recognised (unusual fork / mid-transition): park where the
-                // header strip normally sits (status bar + half an action bar).
-                int status = statusBarHeight();
-                centerInDecor = status + theme.dp(30);
-            }
+            int barBottomInDecor = -1;
 
             if (usable(area.bar, dLoc, screenH)) {
                 area.bar.getLocationOnScreen(vLoc);
                 barLeft = vLoc[0] - dLoc[0];
                 barRight = barLeft + area.bar.getWidth();
+                barBottomInDecor = (vLoc[1] - dLoc[1]) + area.bar.getHeight();
+            }
+
+            boolean haveTitle = usable(area.title, dLoc, screenH);
+            boolean haveSub = haveTitle && usable(area.subtitle, dLoc, screenH);
+            if (haveTitle) {
+                area.title.getLocationOnScreen(vLoc);
+                int top = vLoc[1] - dLoc[1];
+                int bottom = top + area.title.getHeight();
+                if (haveSub) {
+                    area.subtitle.getLocationOnScreen(vLoc);
+                    int subTop = vLoc[1] - dLoc[1];
+                    if (subTop >= top - 4) bottom = Math.max(bottom, subTop + area.subtitle.getHeight());
+                }
+                centerInDecor = (top + bottom) / 2;
+                if (!haveSub && barBottomInDecor > 0) {
+                    // No subtitle line to pair with: the strip's own height is the reliable
+                    // reference (the bar's bottom edge ends the visible header strip).
+                    int stripH = theme.dp(screenW > screenH ? 48 : 56);
+                    centerInDecor = barBottomInDecor - stripH / 2;
+                }
+            } else if (barBottomInDecor > 0) {
+                int stripH = theme.dp(screenW > screenH ? 48 : 56);
+                centerInDecor = barBottomInDecor - stripH / 2;
+            } else {
+                // No title text recognised (unusual fork / mid-transition): park where the
+                // header strip normally sits (status bar + half an action bar).
+                int status = statusBarHeight();
+                centerInDecor = status + theme.dp(30);
             }
 
             int leftInDecor = Math.max(barLeft, 0) + theme.dp(LEFT_INSET_DP);
