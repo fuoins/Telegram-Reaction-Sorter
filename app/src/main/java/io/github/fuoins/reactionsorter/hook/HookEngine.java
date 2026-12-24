@@ -17,8 +17,9 @@ import java.lang.reflect.Method;
  * </ul>
  *
  * <p>Hooks are described as a single listener with optional {@code before} / {@code after}
- * steps. In {@code before} the listener may rewrite {@link Event#args} in place; the
- * (possibly modified) arguments are then handed to the original method.
+ * steps. In {@code before} the listener may rewrite {@link Event#args} in place, or call
+ * {@link Event#skip(Object)} to swallow the original call and return a substitute value;
+ * the (possibly modified) arguments are then handed to the original method.
  */
 public interface HookEngine {
 
@@ -35,6 +36,9 @@ public interface HookEngine {
         /** Mutable argument array: changes made in {@code before} reach the original method. */
         public final Object[] args;
 
+        private boolean skipped;
+        private Object result;
+
         Event(Executable executable, Object thisObject, Object[] args) {
             this.executable = executable;
             this.thisObject = thisObject;
@@ -48,6 +52,24 @@ public interface HookEngine {
         public boolean isMethod(String name) {
             return executable instanceof Method && name.equals(executable.getName());
         }
+
+        /**
+         * Called from {@link Listener#before}: skip the original method entirely and return
+         * {@code value} to the caller instead (use {@code null} for {@code void} methods,
+         * {@code Boolean.FALSE} for a {@code boolean} method that reports "not handled").
+         */
+        public void skip(Object value) {
+            this.skipped = true;
+            this.result = value;
+        }
+
+        public boolean isSkipped() {
+            return skipped;
+        }
+
+        public Object result() {
+            return result;
+        }
     }
 
     interface Listener {
@@ -60,8 +82,8 @@ public interface HookEngine {
 
     /**
      * The engine installed for the hooked process, if any. Used by UI helpers that install
-     * short-lived hooks (the ActionBar subtitle hook) without holding a reference to the
-     * entry point.
+     * short-lived hooks (the back-key interception of the ranking panel) without holding a
+     * reference to the entry point.
      */
     static HookEngine active() {
         return EngineHolder.CURRENT;

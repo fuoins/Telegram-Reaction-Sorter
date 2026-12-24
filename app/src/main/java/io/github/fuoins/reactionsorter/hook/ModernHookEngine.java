@@ -33,6 +33,9 @@ public final class ModernHookEngine implements HookEngine {
                         } catch (Throwable t) {
                             LogX.w("hook before failed: " + event.methodName(), t);
                         }
+                        if (event.isSkipped()) {
+                            return event.result();
+                        }
                         Object result = chain.proceed(event.args);
                         try {
                             listener.after(event);

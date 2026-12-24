@@ -54,6 +54,8 @@ public final class HostTheme {
     public final int divider;
     public final int selector;
     public final int highlight;
+    /** Fill of the search-field-like status box drawn over the chat header. */
+    public final int fieldBg;
     /** Bottom edge of the official ActionBar, in pixels from the top of the decor view. */
     public final int actionBarBottom;
 
@@ -100,6 +102,9 @@ public final class HostTheme {
         this.divider = night ? 0x22FFFFFF : 0x14000000;
         this.selector = night ? 0x33FFFFFF : 0x1F000000;
         this.highlight = night ? 0x2A6AB7F5 : 0x1E2AABEE;
+        // A light grey pill in the day theme, a slightly lifted slate in the night theme —
+        // distinct from the ActionBar colour so the box reads as a field.
+        this.fieldBg = night ? 0xFF2A333C : 0xFFF0F2F5;
 
         int bottom = dp(64);
         try {

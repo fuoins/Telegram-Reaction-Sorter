@@ -1,11 +1,13 @@
 package io.github.fuoins.reactionsorter.core;
 
 /**
- * Builds the short status line shown in the host's own ActionBar subtitle.
+ * Builds the short status line format used for the ranking status.
  *
- * <p>Pure Java on purpose: the whole behaviour is covered by JVM unit tests. The subtitle
- * line is narrow (next to the channel name), so the text is deliberately short and never
- * contains a newline — the previous long status line was the reason for "..." truncation.
+ * <p>Pure Java on purpose: the whole behaviour is covered by JVM unit tests. The line is
+ * narrow (the header box can only show one line next to its buttons), so the text is
+ * deliberately short and never contains a newline. Since 0.6.1 the UI draws its own box over
+ * the header ({@link io.github.fuoins.reactionsorter.ui.HeaderBox}); it no longer writes
+ * into the host's subtitle, but the compact wording rules still apply.
  */
 public final class InfoText {
 

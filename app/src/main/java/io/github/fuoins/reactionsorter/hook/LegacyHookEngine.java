@@ -19,7 +19,11 @@ public final class LegacyHookEngine implements HookEngine {
             @Override
             protected void beforeHookedMethod(MethodHookParam param) {
                 try {
-                    listener.before(new Event(target(param), param.thisObject, param.args));
+                    Event event = new Event(target(param), param.thisObject, param.args);
+                    listener.before(event);
+                    if (event.isSkipped()) {
+                        param.setResult(event.result());
+                    }
                 } catch (Throwable t) {
                     LogX.w("hook before failed: " + param.method.getName(), t);
                 }

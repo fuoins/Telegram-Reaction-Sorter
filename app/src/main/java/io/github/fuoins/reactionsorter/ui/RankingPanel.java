@@ -9,6 +9,7 @@ import android.graphics.Color;
 import android.graphics.PorterDuff;
 import android.graphics.drawable.ColorDrawable;
 import android.graphics.drawable.GradientDrawable;
+import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
 import android.text.TextUtils;
@@ -23,7 +24,10 @@ import android.widget.LinearLayout;
 import android.widget.ListView;
 import android.widget.TextView;
 import android.widget.Toast;
+import android.window.OnBackInvokedCallback;
+import android.window.OnBackInvokedDispatcher;
 
+import java.lang.reflect.Method;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
 import java.util.Date;
@@ -31,26 +35,32 @@ import java.util.List;
 import java.util.Locale;
 
 import io.github.fuoins.reactionsorter.core.ChatResolver;
-import io.github.fuoins.reactionsorter.core.InfoText;
 import io.github.fuoins.reactionsorter.core.MessageDatabase;
 import io.github.fuoins.reactionsorter.core.MessageSnapshot;
 import io.github.fuoins.reactionsorter.core.OnlineReactionScanner;
 import io.github.fuoins.reactionsorter.core.ReactionCounter;
 import io.github.fuoins.reactionsorter.core.ReactionRanker;
 import io.github.fuoins.reactionsorter.core.ReactionRepository;
+import io.github.fuoins.reactionsorter.hook.HookEngine;
 import io.github.fuoins.reactionsorter.settings.ModulePrefs;
 import io.github.fuoins.reactionsorter.util.LogX;
 
 /**
  * Search-style ranking UI that reuses Telegram's own visual language.
  *
- * <p>There is <b>no custom title bar</b>. The short status is written into the host's own
- * ActionBar subtitle (right under the channel name) by {@link ActionBarInfo}; colour,
- * strings and artwork come from {@link HostTheme}. The bottom bar reproduces the geometry
- * of the official {@code ChatActivity.searchContainer}: a 44dp rounded bubble with 7dp
- * side margins, a 15dp bold result counter, 44dp icon buttons and the official blue
- * "Show as List" / "Show as Chat" toggle (host resource {@code SearchAsList} /
- * {@code SearchAsChat}).
+ * <p>There is <b>no custom title bar</b>. Like chat search, opening the panel puts a single
+ * field over the chat header (the channel-name position): a rounded box drawn by
+ * {@link HeaderBox} with a back arrow, the short status and a visible "全量扫描" button.
+ * The host's own title/subtitle is left untouched — nothing is written into the subtitle or
+ * the pinned-message bar. The bottom bar reproduces the geometry of the official
+ * {@code ChatActivity.searchContainer}: a 44dp rounded bubble with 7dp side margins, a 15dp
+ * bold result counter, 44dp icon buttons and the official blue "Show as List" / "Show as
+ * Chat" toggle (host resource {@code SearchAsList} / {@code SearchAsChat}).
+ *
+ * <p>Pressing back exits the panel and stays in the chat, exactly like closing chat search:
+ * on Android 13+ a predictive-back callback is registered on the panel overlay, and the
+ * host's {@code onBackPressed} implementations (and, as a last resort, the BACK key before
+ * the activity sees it) are hooked while the panel is open.
  *
  * <p>"上一个 / 下一个" call the host's own scroll-to-message method, exactly like chat
  * search. "以列表显示" expands a list whose rows follow the current sort order and mimic
@@ -86,7 +96,6 @@ public final class RankingPanel {
         ClassLoader loader;
         ChatResolver.ChatHandle handle;
         HostTheme theme;
-        boolean infoAttached;
         long dialogId;
         List<MessageSnapshot> uiSnapshots = new ArrayList<>();
         List<Integer> uiIds = new ArrayList<>();
@@ -104,7 +113,7 @@ public final class RankingPanel {
         int serverTotal;
         /** Messages obtained from the server so far. */
         int onlineFetched;
-        /** A short problem hint, or "" — used by InfoText. */
+        /** A short problem hint, or "" — shown in the header box and the list header. */
         String problem = "";
         /** Longer detail shown only in the list header, never ellipsized. */
         String detail = "";
@@ -117,6 +126,14 @@ public final class RankingPanel {
         ListView list;
         RankAdapter adapter;
         List<MessageSnapshot> ranked = new ArrayList<>();
+
+        /** Search-field-like status box over the chat header; may be null. */
+        HeaderBox header;
+        /** Hooks that swallow the back key / onBackPressed while the panel is open. */
+        final List<HookEngine.Handle> backHooks = new ArrayList<>();
+        /** API 33+ predictive-back registration (kept as Object so older runtimes never load it). */
+        Object backDispatcher;
+        Object backCallback;
     }
 
     /** Entry point used by the overflow-menu item and (optionally) the floating fallback. */
@@ -155,34 +172,38 @@ public final class RankingPanel {
             s.dialogId = handle.dialogId();
             REPO.putUi(s.dialogId, s.uiSnapshots);
 
-            View titleArea = ActionBarInfo.findTitleArea(activity);
+            View titleArea = HeaderBox.findAnchor(activity);
             s.theme = HostTheme.from(activity, titleArea);
-            s.infoAttached = ActionBarInfo.attach(activity, titleArea);
 
             LogX.i("panel opened: " + s.uiSnapshots.size() + " live messages, dialog="
                     + s.dialogId + ", jump=" + handle.canJump() + ", sort=" + s.sortMode
-                    + ", subtitleInfo=" + s.infoAttached + ", night=" + s.theme.night);
+                    + ", anchor=" + (titleArea == null ? "none" : titleArea.getClass().getName())
+                    + ", night=" + s.theme.night);
 
-            buildViews(s);
             CURRENT = s;
+            buildViews(s, titleArea);
             refresh(s);
+            installBack(s);
             startScan(s);
         } catch (Throwable t) {
             LogX.e("failed to open ranking panel", t);
-            // The subtitle hook may already be installed; always release it on failure.
+            // Always tear down whatever was already added (overlay, header box, back hooks).
             close();
             Toast.makeText(activity, "排行失败，详见 Xposed 日志", Toast.LENGTH_SHORT).show();
         }
     }
 
-    /** Remove the overlay, cancel any running scan and forget the session. */
+    /** Remove the overlay, cancel any running scan, release the back hooks and forget the session. */
     public static void close() {
-        Session s = CURRENT;
+        final Session s = CURRENT;
         CURRENT = null;
         if (s != null) s.cancelled = true;
         cancelActiveScan();
-        ActionBarInfo.detach();
         if (s == null) return;
+        if (s.header != null) {
+            s.header.destroy();
+            s.header = null;
+        }
         try {
             ViewGroup decor = (ViewGroup) s.activity.getWindow().getDecorView();
             View overlay = decor.findViewWithTag(OVERLAY_TAG);
@@ -190,9 +211,13 @@ public final class RankingPanel {
         } catch (Throwable t) {
             LogX.d("cannot remove panel overlay: " + t);
         }
+        // Release the back hooks after the current call stack returns: close() is usually
+        // invoked from inside our own back hook, and unhooking a method while its hook runs
+        // is racy on the legacy Xposed API.
+        MAIN.post(() -> releaseBack(s));
     }
 
-    private static void buildViews(final Session s) {
+    private static void buildViews(final Session s, View titleArea) {
         Activity a = s.activity;
         HostTheme t = s.theme;
 
@@ -356,6 +381,20 @@ public final class RankingPanel {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         overlay.requestFocus();
         s.overlay = overlay;
+
+        // The search-field-like box over the channel name (title area). It lives inside our
+        // overlay, so it is never written into the host's subtitle / pinned-message views.
+        s.header = HeaderBox.attach(overlay, a, titleArea, t, new HeaderBox.Listener() {
+            @Override
+            public void onClose() {
+                close();
+            }
+
+            @Override
+            public void onScan() {
+                onScanButton(s);
+            }
+        });
     }
 
     private static ImageView iconButton(Activity a, HostTheme t,
@@ -397,9 +436,9 @@ public final class RankingPanel {
         s.listToggle.setText(s.listVisible ? t.showAsChat() : t.showAsList());
         s.list.setVisibility(s.listVisible ? View.VISIBLE : View.GONE);
 
-        if (s.infoAttached) {
-            ActionBarInfo.update(InfoText.of(size, sum.maxReactions, s.scanning,
-                    s.windowOnly, s.problem));
+        if (s.header != null) {
+            s.header.setInfo(headerInfo(s, sum));
+            s.header.setScanning(s.scanning);
         }
 
         StringBuilder header = new StringBuilder();
@@ -496,16 +535,9 @@ public final class RankingPanel {
                 .setItems(items.toArray(new CharSequence[0]), (dialog, which) -> {
                     String picked = items.get(which);
                     if (picked.startsWith("重新扫描（")) {
-                        REPO.clear(s.dialogId);
-                        REPO.putUi(s.dialogId, s.uiSnapshots);
-                        s.serverTotal = 0;
-                        s.onlineFetched = 0;
-                        startScan(s);
+                        startFullRescan(s);
                     } else if (picked.startsWith("停止当前扫描")) {
-                        cancelActiveScan();
-                        s.scanning = false;
-                        s.problem = "扫描已停止";
-                        refresh(s);
+                        stopScan(s);
                     } else if (picked.startsWith("仅重新扫描")) {
                         startScan(s);
                     } else if (picked.startsWith("切换到全量") || picked.startsWith("仅当前窗口")) {
@@ -534,6 +566,212 @@ public final class RankingPanel {
     private static int modeIndex(ReactionRanker.SortMode mode) {
         for (int i = 0; i < MODES.length; i++) if (MODES[i] == mode) return i;
         return 0;
+    }
+
+    /** One-line status for the box over the channel name (kept short so it fits one line). */
+    private static String headerInfo(Session s, ReactionRanker.Summary sum) {
+        if (s.problem != null && !s.problem.isEmpty()) return "回应排行 · " + s.problem;
+        if (s.scanning) {
+            StringBuilder sb = new StringBuilder("回应排行 · 扫描中");
+            if (s.serverTotal > 0) {
+                sb.append(" ").append(Math.min(s.onlineFetched, s.serverTotal))
+                        .append("/").append(s.serverTotal);
+            } else if (sum.totalMessages > 0) {
+                sb.append(" ").append(sum.totalMessages).append(" 条");
+            }
+            return sb.toString();
+        }
+        StringBuilder sb = new StringBuilder("回应排行 · ").append(sum.totalMessages).append(" 条");
+        if (sum.maxReactions > 0) sb.append(" · 最高 ").append(sum.maxReactions);
+        if (s.windowOnly) sb.append(" · 仅窗口");
+        return sb.toString();
+    }
+
+    /** The "全量扫描 / 停止扫描" button in the header box. */
+    private static void onScanButton(Session s) {
+        if (CURRENT != s) return;
+        if (s.scanning) {
+            stopScan(s);
+            return;
+        }
+        startFullRescan(s);
+        Toast.makeText(s.activity, "开始全量扫描（服务器全部消息 + 本地库）",
+                Toast.LENGTH_SHORT).show();
+    }
+
+    private static void stopScan(Session s) {
+        cancelActiveScan();
+        s.scanning = false;
+        s.problem = "扫描已停止";
+        s.detail = "已停止扫描，保留当前结果。";
+        refresh(s);
+    }
+
+    /** Clears the cached results of this chat and restarts a full (server + local) scan. */
+    private static void startFullRescan(Session s) {
+        s.windowOnly = false;
+        s.currentIndex = 0;
+        s.serverTotal = 0;
+        s.onlineFetched = 0;
+        s.problem = "";
+        REPO.clear(s.dialogId);
+        REPO.putUi(s.dialogId, s.uiSnapshots);
+        refresh(s);
+        startScan(s);
+    }
+
+    // ------------------------------------------------------------------ back ---
+
+    /**
+     * Makes BACK exit the ranking panel while staying in the chat, exactly like closing the
+     * host's chat search. Three independent mechanisms are installed while the panel is open:
+     *
+     * <ol>
+     *   <li>Android 13+: an {@code OnBackInvokedCallback} registered on the overlay's back
+     *       dispatcher — Nagram XF enables predictive back, so no BACK key event is ever
+     *       delivered to views or activities;</li>
+     *   <li>hooks on the host's own {@code onBackPressed} methods (chat fragment and host
+     *       activity) — Nagram XF and its forks keep Telegram's class / method names;</li>
+     *   <li>as a last resort for obfuscated hosts on older Android: the BACK key is swallowed
+     *       at the decor view before the activity sees it (dialogs keep handling it).</li>
+     * </ol>
+     *
+     * Each of them closes the panel and reports "handled", so the host neither closes the
+     * chat nor leaves our overlay behind on the chat list.
+     */
+    private static void installBack(final Session s) {
+        if (Build.VERSION.SDK_INT >= 33) {
+            try {
+                BackApi33.register(s);
+            } catch (Throwable t) {
+                LogX.d("predictive back callback unavailable: " + t);
+            }
+        }
+        final HookEngine engine = HookEngine.active();
+        if (engine == null) return;
+        try {
+            hookBackPressed(s, engine, s.handle.fragment());
+        } catch (Throwable t) {
+            LogX.d("cannot hook chat onBackPressed: " + t);
+        }
+        try {
+            hookBackPressed(s, engine, s.activity);
+        } catch (Throwable t) {
+            LogX.d("cannot hook activity onBackPressed: " + t);
+        }
+        try {
+            Method m = ViewGroup.class.getDeclaredMethod("dispatchKeyEvent", KeyEvent.class);
+            try {
+                m.setAccessible(true);
+            } catch (Throwable ignored) {
+                // hooking does not need accessibility
+            }
+            s.backHooks.add(engine.hook(m, new HookEngine.Listener() {
+                @Override
+                public void before(HookEngine.Event event) {
+                    if (CURRENT != s) return;
+                    if (!(event.thisObject instanceof View) || event.args.length == 0
+                            || !(event.args[0] instanceof KeyEvent)) return;
+                    KeyEvent key = (KeyEvent) event.args[0];
+                    if (key.getKeyCode() != KeyEvent.KEYCODE_BACK
+                            || key.getAction() != KeyEvent.ACTION_UP) return;
+                    View decor = s.activity.getWindow().getDecorView();
+                    // A dialog / popup window has its own decor root: let it handle back itself.
+                    if (((View) event.thisObject).getRootView() != decor) return;
+                    close();
+                    event.skip(Boolean.TRUE);
+                }
+            }));
+        } catch (Throwable t) {
+            LogX.d("cannot hook dispatchKeyEvent: " + t);
+        }
+    }
+
+    /** Hooks every {@code onBackPressed(...)} declared by the target's own class hierarchy. */
+    private static void hookBackPressed(final Session s, HookEngine engine, Object target) {
+        if (target == null) return;
+        Class<?> cls = target.getClass();
+        int depth = 0;
+        while (cls != null && depth++ < 12) {
+            String name = cls.getName();
+            if (name.startsWith("android.") || name.startsWith("androidx.")
+                    || name.startsWith("java.") || name.startsWith("javax.")) break;
+            for (final Method m : cls.getDeclaredMethods()) {
+                if (!"onBackPressed".equals(m.getName())) continue;
+                Class<?>[] p = m.getParameterTypes();
+                final Object handled;
+                if (p.length == 0) {
+                    handled = null;                  // void onBackPressed()
+                } else if (p.length == 1 && (p[0] == boolean.class || p[0] == Boolean.class)) {
+                    handled = Boolean.FALSE;         // boolean onBackPressed(boolean) → "consumed"
+                } else {
+                    continue;
+                }
+                try {
+                    try {
+                        m.setAccessible(true);
+                    } catch (Throwable ignored) {
+                        // hooking does not need accessibility
+                    }
+                    s.backHooks.add(engine.hook(m, new HookEngine.Listener() {
+                        @Override
+                        public void before(HookEngine.Event event) {
+                            if (CURRENT != s) return;
+                            close();
+                            event.skip(handled);
+                        }
+                    }));
+                } catch (Throwable t) {
+                    LogX.d("cannot hook " + m + ": " + t);
+                }
+            }
+            cls = cls.getSuperclass();
+        }
+    }
+
+    private static void releaseBack(Session s) {
+        if (Build.VERSION.SDK_INT >= 33) {
+            try {
+                BackApi33.unregister(s);
+            } catch (Throwable ignored) {
+                // best effort
+            }
+        }
+        for (HookEngine.Handle h : s.backHooks) {
+            try {
+                h.unhook();
+            } catch (Throwable ignored) {
+                // best effort
+            }
+        }
+        s.backHooks.clear();
+    }
+
+    /** Isolated so Android versions below 13 never resolve the API 33 classes. */
+    private static final class BackApi33 {
+        static void register(final Session s) {
+            OnBackInvokedCallback callback = () -> {
+                if (CURRENT == s) close();
+            };
+            OnBackInvokedDispatcher dispatcher =
+                    s.overlay != null ? s.overlay.findOnBackInvokedDispatcher() : null;
+            if (dispatcher == null) dispatcher = s.activity.getOnBackInvokedDispatcher();
+            if (dispatcher == null) return;
+            dispatcher.registerOnBackInvokedCallback(
+                    OnBackInvokedDispatcher.PRIORITY_DEFAULT, callback);
+            s.backDispatcher = dispatcher;
+            s.backCallback = callback;
+        }
+
+        static void unregister(Session s) {
+            if (s.backDispatcher instanceof OnBackInvokedDispatcher
+                    && s.backCallback instanceof OnBackInvokedCallback) {
+                ((OnBackInvokedDispatcher) s.backDispatcher)
+                        .unregisterOnBackInvokedCallback((OnBackInvokedCallback) s.backCallback);
+            }
+            s.backDispatcher = null;
+            s.backCallback = null;
+        }
     }
 
     // ------------------------------------------------------------------ scan ---

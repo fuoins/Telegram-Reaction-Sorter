@@ -2,9 +2,9 @@
 
 一个 **LSPosed / Xposed 模块**，给 Telegram Android 客户端加一个功能：
 
-> 像**聊天内搜索**一样使用回应排行：在聊天右上角「三个点」菜单里点「回应排行」，状态显示在**频道名下方**，用官方样式底栏的**上一个 / 下一个**依次定位到消息，切换**按回应数排序**，点「**以列表显示**」按当前排序方式以官方搜索结果那种列表查看每条消息的回应明细。
+> 像**聊天内搜索**一样使用回应排行：在聊天右上角「三个点」菜单里点「回应排行」，**频道名位置直接出现一个搜索框样式的状态框**（带返回箭头和「全量扫描」按钮），按**返回键**退出排行、停留在聊天里；用官方样式底栏的**上一个 / 下一个**依次定位到消息，切换**按回应数排序**，点「**以列表显示**」按当前排序方式以官方搜索结果那种列表查看每条消息的回应明细。
 
-**适配（0.6.0）**：同时支持**旧版 Xposed API 82**（LSPosed 1.x / LSPatch 等）与**新版 libxposed API 102**（LSPosed 2.x / Vector 2.2），并适配了 **Nagram XF**（包名 `fork.risin42.nagramx`）、**最新官方 Telegram（13.4.x）** 及 Nagram XF 等 13.x 分支：新版客户端把三点菜单改成了**悬浮层**而不是 PopupWindow，官方 Telegram 13.2.0 起也不再保留 `org.telegram.messenger.*` 的类名——这两处都做了对应适配（见下文）。
+**0.6.1**：顶部状态改成频道名位置的搜索框样式浮动框（不再改写宿主副标题/置顶消息）、返回键直接退出面板、恢复可见的「全量扫描」按钮。**适配（0.6.0）**：同时支持**旧版 Xposed API 82**（LSPosed 1.x / LSPatch 等）与**新版 libxposed API 102**（LSPosed 2.x / Vector 2.2），并适配了 **Nagram XF**（包名 `fork.risin42.nagramx`）、**最新官方 Telegram（13.4.x）** 及 Nagram XF 等 13.x 分支：新版客户端把三点菜单改成了**悬浮层**而不是 PopupWindow，官方 Telegram 13.2.0 起也不再保留 `org.telegram.messenger.*` 的类名——这两处都做了对应适配（见下文）。
 
 **核心能力（0.5.0）**：分页读取**服务器上该聊天的全部消息**的回应数，而不是只读客户端本地缓存过的那一小段。做法是调用 Telegram 自己的 `messages.getHistory`——它返回的永远是**消息元数据**（文本、媒体引用、以及完整的表情回应），图片/视频/文件的内容走完全独立的下载通道。因此可以快速把整个频道的历史消息回应数全部拿到，且**不下载任何一张图片或一段视频、不写入本地库、不改变聊天界面**。
 
@@ -12,7 +12,8 @@
 - 📭 **只取元数据**：只解析每条消息的 `id / date / reactions`（外加 64 字符文本预览用于列表显示——它本就在元数据里，不额外发请求），随即丢弃 TL 响应对象；媒体文件字节从不请求
 - 📊 **渐进出结果**：每完成一波就并入排行并刷新，列表头部显示「服务器：共 N 条 · 已取 M 条 / 读取中」，无需等全扫完
 - 📚 **本地库即时兜底**：打开时先秒扫 `cache4.db` 出一个完整排行，在线扫描随后补全；离线或在线接口不可用时自动保留本地结果
-- 🏷️ **状态在频道名那里**：短状态写进官方 ActionBar 副标题行，**没有自造顶栏、不会「...」截断**；完整统计在「以列表显示」的列表头部
+- 🏷️ **频道名位置的搜索框样式状态框**：不改写宿主的副标题 / 置顶消息文本，而是在标题区画一个圆角框（返回箭头 + 短状态 + 可见的「全量扫描」按钮）；完整统计在「以列表显示」的列表头部
+- ↩️ **返回键直接退出排行**：和关闭聊天内搜索一样——面板开着时按返回只关面板，不退出聊天；Android 13+ 走 `OnBackInvokedCallback`，其余走宿主 `onBackPressed` hook / 返回键拦截
 - 🔼🔽 **上一个 / 下一个**：底栏显示官方 `Of` 计数格式，调用客户端自己的 `scrollToMessageId` 跳转
 - ⇅ **底栏排序方式**：只保留两个——**回应最多 → 最少** / **回应最少 → 最多**
 - ☰ **以列表显示**：官方 `SearchAsList` / `SearchAsChat` 文案的蓝色切换，按当前排序展开官方搜索结果样式的列表
@@ -79,24 +80,25 @@
 | 官方搜索 | 本模块 |
 | --- | --- |
 | 三点菜单里的搜索 | 三点菜单里的「回应排行」 |
-| 频道名下方的副标题行 | 写入短状态 `回应排行 · 47 条 · 最高 30` |
+| 打开搜索后标题区被搜索框替换 | 频道名位置浮出一个圆角状态框：`←` 返回箭头 + `回应排行 · 47 条 · 最高 30` + 「全量扫描」按钮（不改宿主任何文本 View） |
 | 底栏 `N of M` + 上/下图标 | 同一套 44dp / 7dp / 15dp 参数，计数用宿主 `Of` 文案，箭头用宿主 drawable |
 | 右侧蓝色「以列表显示」 | 同位置同样式，文案直接用宿主 `SearchAsList` / `SearchAsChat` |
 | 搜索结果 cell：头像、标题、预览、时间、徽章、缩进分隔线 | 同款布局，额外显示 `👍×30 ❤️×12`、总数徽章、`#消息ID` |
 | 搜索过滤条件 | 底栏「排序方式」：只保留**回应最多/最少**两项 |
+| 返回键 / 搜索框返回箭头关闭搜索 | 返回键 / 状态框 `←` 箭头关闭排行（停留在聊天里） |
 
-**默认「聊天模式」**：只有官方 ActionBar（频道名 + 我们的状态）和这一条官方样式底栏，中间透明、可触摸穿透，点「下一个」能真实看到消息流滚动。点「以列表显示」才按当前排序展开结果列表；点列表项自动收起并跳到原消息。
+**默认「聊天模式」**：顶部是频道名位置的圆角状态框，底部是一条官方样式底栏，中间透明、可触摸穿透，点「下一个」能真实看到消息流滚动。点「以列表显示」才按当前排序展开结果列表；点列表项自动收起并跳到原消息。
 
-### 状态为什么在频道名那里
+### 状态框为什么画在标题区
 
-`ChatActivity` 的频道名/副标题在 `ChatAvatarContainer` 内（`SimpleTextView` / `AnimatedTextView`）；`ActionBar` 手动 layout 子 View（覆写 `onLayout` 且不调 `super`），往里 `addView` 不会被摆放。所以 `ActionBarInfo`：
+`ChatActivity` 的频道名/副标题在 `ChatAvatarContainer` 内（`SimpleTextView` / `AnimatedTextView`）。Nagram XF 的标题区是浮动的玻璃头，副标题槽位很容易被误认成「置顶消息」文本——0.6.0 曾把状态 hook 进宿主的 `setText`，在 Nagram XF 上就显示到了置顶消息那里。0.6.1 起改为：
 
-1. 从 decor 做受限 BFS，找屏幕顶部、子树里有 ≥2 个文本 View 的容器（标题区），取最靠下、最靠左的那个当副标题；
-2. 按方法签名 `setText(CharSequence)` 识别（`SimpleTextView` 返回 `boolean`、`AnimatedTextView` 返回 `void`，两者都覆盖）；
-3. 通过当前生效的 hook 引擎（旧入口 `LegacyHookEngine` = API 82，新入口 `ModernHookEngine` = libxposed API 102）拦截这些 `setText` 方法，仅在 `thisObject` 是该副标题 View 时替换参数——宿主会不断刷新副标题，所以必须 hook 而非只调一次；
-4. 关闭面板时 `unhook` 并恢复原文与可见性。文案由纯 Java `InfoText` 生成，硬上限 22 字符。
+1. 从 decor 做受限 BFS，找屏幕顶部可见的文本 View 里**最靠上**的那个（频道名——置顶消息条在它下方，因此不会被选中）；
+2. 从它沿 parent 往上找到「同时包含 ≥2 个文本 View、且不是全宽栏」的容器（即 `ChatAvatarContainer`）；
+3. 在面板自己的全屏 overlay 里画一个圆角搜索框样式的 `HeaderBox`：`←`（关闭）、单行状态、蓝色「全量扫描」按钮；按标题区的位置/宽度定位，并每 150ms 跟随一次（头部滑动时也不脱位）；
+4. 不改写宿主任何文本 View，关闭面板时随 overlay 一起移除。
 
-配色由 `HostTheme` 沿 parent 链找到官方 ActionBar 的 `ColorDrawable` 背景色再由亮度推深浅；字符串和图标通过 `getIdentifier` 按**资源名**取宿主的本地化文案与 artwork。找不到标题区时静默跳过状态显示，**绝不回退成自造顶栏**——完整汇总仍在列表头部。
+配色由 `HostTheme` 沿 parent 链找到官方 ActionBar 的 `ColorDrawable` 背景色再由亮度推深浅；字符串和图标通过 `getIdentifier` 按**资源名**取宿主的本地化文案与 artwork。找不到标题区时退化为顶部固定位置，**绝不回退改写宿主的副标题**——完整汇总始终在列表头部。
 
 ### 三点菜单是怎么注入的
 
@@ -185,8 +187,10 @@ ir.ilmili.telegraph、ua.entaytion.entinygram
 | 底栏「回应 ↓ / ↑」 | 在「回应最多 → 最少」与「回应最少 → 最多」间切换，保持当前选中项 |
 | 底栏「以列表显示」 | 按当前排序展开官方搜索结果样式的列表（含回应明细与完整统计头部）；再点收起 |
 | 点列表项 / 长按列表项 | 收起列表并跳转到原消息 / 复制消息 ID |
+| 顶部状态框左侧 `←` | 关闭排行（等同返回键），停留在聊天里 |
+| 顶部状态框「全量扫描」 | 清掉该聊天的缓存结果，重新并行分页读取服务器全部消息 + 本地库；扫描中按钮变为「停止扫描」 |
 | 底栏 `⋮` | 重新扫描（服务器全量 + 本地库）/ 停止当前扫描 / 仅重新扫描本地库 / 仅当前窗口 ↔ 全量 / 关闭排行 |
-| 返回键 | 关闭面板，官方副标题恢复原样 |
+| 返回键 | 关闭面板并停留在聊天里（不再退出聊天、也不会把面板留在聊天列表上） |
 
 设置项：启用模块、三点菜单入口、悬浮入口（回退，默认关）、默认排序方式（两项）、默认降序（兼容）、只显示有回应的消息、合并相册、最小回应数、前 N 条、详细日志，**以及**：
 
@@ -208,7 +212,7 @@ ir.ilmili.telegraph、ua.entaytion.entinygram
 `.github/workflows/build.yml` 在 `push` / `PR` / `workflow_dispatch` / `v*` 标签时触发：
 
 1. `temurin` JDK 17 + Android SDK 35 / build-tools 35.0.0（使用 runner 自带 SDK）
-2. `./gradlew :app:testDebugUnitTest` —— 排序模式、排行过滤、仓库合并、在线分页规划 / 限流解析、副标题短文案的 JVM 单测
+2. `./gradlew :app:testDebugUnitTest` —— 排序模式、排行过滤、仓库合并、在线分页规划 / 限流解析、短状态文案的 JVM 单测
 3. `./gradlew :app:assembleDebug :app:assembleRelease` —— 产出两个可直接安装的 APK
 4. 校验产物：`assets/xposed_init`（旧入口）、`META-INF/xposed/{java_init.list,module.prop,scope.list}`（新入口与作用域）、dex 里存在 `HookEntry` / `ModernHookEntry` / libxposed `XposedProvider`，上传 artifact（保留 30 天）
 5. 推送 `v*` 标签时自动创建 Release 并附上 APK
@@ -239,7 +243,8 @@ export ANDROID_HOME=/path/to/android-sdk
 - **会触发 Telegram 的速率限制**：超大频道（数万条）可能需要数百个 `getHistory` 请求，遇到 `FLOOD_WAIT_x` 会解析限流并停止、保留已取到的部分，稍后可重新扫描（已并入的结果不会丢）。降低并发数可减少触发概率。
 - 在线扫描依赖 `org.telegram.tgnet.**`（`TL_messages_getHistory` / `ConnectionsManager.sendRequest` / `RequestDelegate`）这些所有客户端都 keep 的接口；官方 13.2+ 混淆 `org.telegram.messenger.*` 后，账号与 InputPeer 改用 `OnlineReactionScanner` / `PeerResolver` 的兜底路径（`userconfing` 偏好 + `ConnectionsManager.Instance[]`；聊天界面字段里的 `TLRPC.User` / `TLRPC.Chat`）。若某个客户端仍对不上，会明确提示「在线不可用」并**自动保留本地库结果**。
 - 三点菜单注入靠框架方法（`PopupWindow.show*` / `ViewGroup.addView`）+ 结构判定，已覆盖旧版 PopupWindow 与 13.x 的悬浮层两种菜单。极少数 fork 若改用完全自绘菜单，可在模块设置里开启「悬浮入口按钮」。
-- 频道名下方的状态依赖能定位到官方标题区的副标题 View；找不到时**静默不显示状态**（不弹自造顶栏），排行/底栏/列表全部照常，完整统计仍在列表头部。
+- 顶部状态框依赖能从 decor 顶部找到「最靠上的文本 View」及其标题容器；找不到时退化为屏幕顶部固定位置的同一个框（仍不改写宿主任何文本），排行/底栏/列表全部照常，完整统计仍在列表头部。
+- 返回键拦截有三层（Android 13+ `OnBackInvokedCallback`、宿主 `onBackPressed` 同名方法 hook、`ViewGroup.dispatchKeyEvent` 兜底）；若某个客户端把 `onBackPressed` 改名且关闭了预测性返回（API < 33 的设备），仍可由面板聚焦时的 `OnKeyListener` 吞掉返回键，极少数情况下可能失效（此时点状态框 `←` 或 `⋮ → 关闭排行` 退出）。
 - 结果列表仍是纯代码构建的 View：几何、字号、配色对齐官方搜索结果 cell，主色/蓝字/图标取自宿主资源或官方 ActionBar 背景色，但不逐像素复用官方 Drawable；左侧圆位显示排名序号而非头像。
 - 跳转依赖 `scrollToMessageId` 的签名指纹；若某个 fork 大改该方法，会提示「未找到跳转接口」，但排行与列表仍可用（长按可复制消息 ID）。
 - 若设备存储策略阻止只读打开 `cache4.db`，本地兜底会失败并提示，但在线全量不受影响。
@@ -263,7 +268,7 @@ app/src/main/java/io/github/fuoins/reactionsorter/
 │   ├── MessageSnapshot.java       与 Android 无关的消息快照
 │   ├── ReactionRanker.java        纯 Java 排序模式 / 过滤 / 合并（可单测）
 │   ├── ReactionRepository.java    纯 Java 三源去重合并：窗口 / 在线 / 本地库（可单测）
-│   ├── InfoText.java              纯 Java 生成官方副标题用的短状态（可单测）
+│   ├── InfoText.java              纯 Java 生成短状态文案（可单测，0.6.1 起 UI 改用自绘状态框）
 │   ├── OnlineScanPlan.java        纯 Java 在线分页规划与 FLOOD_WAIT 解析（可单测）
 │   ├── OnlineReactionScanner.java 在线全量扫描：getHistory 并行分页、只取元数据、渐进回调
 │   ├── TlMessageDecoder.java      用宿主自己的 TLdeserialize 解 data BLOB
@@ -285,8 +290,8 @@ app/src/main/java/io/github/fuoins/reactionsorter/
 ├── ui/
 │   ├── FloatingEntry.java          兼容回退悬浮入口（默认关）
 │   ├── HostTheme.java              复用官方配色、本地化文案与图标 drawable
-│   ├── ActionBarInfo.java          把状态写进官方 ActionBar 副标题（按签名 hook setText）
-│   └── RankingPanel.java           官方 44dp 底栏 / 以列表显示 / 两阶段扫描 / 官方样式结果列表
+│   ├── HeaderBox.java              频道名位置的搜索框样式状态框（返回箭头 + 状态 + 全量扫描按钮）
+│   └── RankingPanel.java           官方 44dp 底栏 / 以列表显示 / 两阶段扫描 / 返回键退出 / 官方样式结果列表
 └── util/                          日志（LogX + Legacy/Modern Sink）与防御式反射工具
 app/src/main/resources/META-INF/xposed/   module.prop / java_init.list / scope.list
 app/src/test/                       ReactionRanker / SortMode / ReactionRepository /
