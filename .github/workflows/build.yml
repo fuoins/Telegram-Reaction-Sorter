@@ -49,8 +49,12 @@ jobs:
           yes | "$SDKMANAGER" --licenses > /dev/null || true
           "$SDKMANAGER" --install "platforms;android-35" "build-tools;35.0.0" "platform-tools"
 
-      - name: Set up Gradle (with build cache)
+      - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
+        with:
+          # GitHub Free accounts share a small Actions storage quota; Gradle caches were
+          # ~380 MB per repo and filled it up. The build is small enough to skip caching.
+          cache-disabled: true
 
       - name: Make wrapper executable
         run: chmod +x gradlew

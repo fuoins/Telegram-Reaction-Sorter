@@ -172,19 +172,35 @@ public final class RankingPanel {
             s.dialogId = handle.dialogId();
             REPO.putUi(s.dialogId, s.uiSnapshots);
 
-            View titleArea = HeaderBox.findAnchor(activity);
-            s.theme = HostTheme.from(activity, titleArea);
+            HeaderBox.Area area = HeaderBox.findArea(activity);
+            s.theme = HostTheme.from(activity, area.themeAnchor());
 
             LogX.i("panel opened: " + s.uiSnapshots.size() + " live messages, dialog="
                     + s.dialogId + ", jump=" + handle.canJump() + ", sort=" + s.sortMode
-                    + ", anchor=" + (titleArea == null ? "none" : titleArea.getClass().getName())
+                    + ", title=" + (area.title == null ? "none" : area.title.getClass().getName())
+                    + ", bar=" + (area.bar == null ? "none" : area.bar.getClass().getName())
+                    + ", cached=" + REPO.hasFullScan(s.dialogId)
                     + ", night=" + s.theme.night);
 
+            // Entering the panel never starts a scan on its own: the ranking is built from
+            // what is already known (a previous full scan kept in memory for this chat, plus
+            // the messages currently on screen). The user starts a scan with the visible
+            // "全量扫描" button (or the overflow menu) when they want fresh server data.
+            if (REPO.hasFullScan(s.dialogId)) {
+                s.windowOnly = false;
+                s.serverTotal = REPO.serverTotal(s.dialogId);
+                s.onlineFetched = REPO.onlineCount(s.dialogId);
+                s.detail = "已载入上次扫描结果；点右上角「全量扫描」可重新扫描服务器全部消息。";
+            } else {
+                s.windowOnly = true;
+                s.detail = "当前只统计屏幕上的消息；点右上角「全量扫描」获取服务器全部消息 + 本地库。";
+            }
+            s.problem = "";
+
             CURRENT = s;
-            buildViews(s, titleArea);
+            buildViews(s, area);
             refresh(s);
             installBack(s);
-            startScan(s);
         } catch (Throwable t) {
             LogX.e("failed to open ranking panel", t);
             // Always tear down whatever was already added (overlay, header box, back hooks).
@@ -217,7 +233,7 @@ public final class RankingPanel {
         MAIN.post(() -> releaseBack(s));
     }
 
-    private static void buildViews(final Session s, View titleArea) {
+    private static void buildViews(final Session s, HeaderBox.Area area) {
         Activity a = s.activity;
         HostTheme t = s.theme;
 
@@ -384,7 +400,7 @@ public final class RankingPanel {
 
         // The search-field-like box over the channel name (title area). It lives inside our
         // overlay, so it is never written into the host's subtitle / pinned-message views.
-        s.header = HeaderBox.attach(overlay, a, titleArea, t, new HeaderBox.Listener() {
+        s.header = HeaderBox.attach(overlay, a, area, t, new HeaderBox.Listener() {
             @Override
             public void onClose() {
                 close();
@@ -437,7 +453,8 @@ public final class RankingPanel {
         s.list.setVisibility(s.listVisible ? View.VISIBLE : View.GONE);
 
         if (s.header != null) {
-            s.header.setInfo(headerInfo(s, sum));
+            String[] lines = headerLines(s, sum);
+            s.header.setLines(lines[0], lines[1]);
             s.header.setScanning(s.scanning);
         }
 
@@ -539,6 +556,11 @@ public final class RankingPanel {
                     } else if (picked.startsWith("停止当前扫描")) {
                         stopScan(s);
                     } else if (picked.startsWith("仅重新扫描")) {
+                        s.windowOnly = false;
+                        s.serverTotal = 0;
+                        s.onlineFetched = 0;
+                        s.problem = "";
+                        refresh(s);
                         startScan(s);
                     } else if (picked.startsWith("切换到全量") || picked.startsWith("仅当前窗口")) {
                         s.windowOnly = !s.windowOnly;
@@ -568,23 +590,49 @@ public final class RankingPanel {
         return 0;
     }
 
-    /** One-line status for the box over the channel name (kept short so it fits one line). */
-    private static String headerInfo(Session s, ReactionRanker.Summary sum) {
-        if (s.problem != null && !s.problem.isEmpty()) return "回应排行 · " + s.problem;
+    /**
+     * Two lines for the box over the channel name:
+     * <ul>
+     *   <li>{@code main} — {回应排行 · 1234 条 · 最高 67} (or the live scan progress);</li>
+     *   <li>{@code sub} — {有回应 456 · 合计 7890 · 已扫 300/500} plus any stop/error hint.</li>
+     * </ul>
+     * The stats always stay visible; a problem such as "扫描已停止" is only a prefix of the
+     * detail line instead of replacing everything (the 0.6.1 box showed nothing else).
+     */
+    private static String[] headerLines(Session s, ReactionRanker.Summary sum) {
+        int server = s.serverTotal > 0 ? s.serverTotal : REPO.serverTotal(s.dialogId);
+        int fetched = Math.max(s.onlineFetched, REPO.onlineCount(s.dialogId));
+        boolean problem = s.problem != null && !s.problem.isEmpty();
+
+        StringBuilder main = new StringBuilder("回应排行");
         if (s.scanning) {
-            StringBuilder sb = new StringBuilder("回应排行 · 扫描中");
-            if (s.serverTotal > 0) {
-                sb.append(" ").append(Math.min(s.onlineFetched, s.serverTotal))
-                        .append("/").append(s.serverTotal);
+            main.append(" · 扫描中");
+            if (server > 0) {
+                main.append(" ").append(Math.min(fetched, server)).append("/").append(server);
             } else if (sum.totalMessages > 0) {
-                sb.append(" ").append(sum.totalMessages).append(" 条");
+                main.append(" ").append(sum.totalMessages).append(" 条");
             }
-            return sb.toString();
+            String sub = "已取 " + sum.totalMessages + " 条 · 有回应 " + sum.reactedMessages
+                    + " · 最高 " + sum.maxReactions;
+            return new String[]{main.toString(), sub};
         }
-        StringBuilder sb = new StringBuilder("回应排行 · ").append(sum.totalMessages).append(" 条");
-        if (sum.maxReactions > 0) sb.append(" · 最高 ").append(sum.maxReactions);
-        if (s.windowOnly) sb.append(" · 仅窗口");
-        return sb.toString();
+
+        if (sum.totalMessages > 0) main.append(" · ").append(sum.totalMessages).append(" 条");
+        if (sum.maxReactions > 0) main.append(" · 最高 ").append(sum.maxReactions);
+
+        StringBuilder sub = new StringBuilder();
+        if (problem) sub.append(s.problem).append(" · ");
+        sub.append("有回应 ").append(sum.reactedMessages)
+                .append(" · 合计 ").append(sum.totalReactions);
+        if (s.windowOnly) {
+            sub.append(" · 仅窗口");
+        } else if (server > 0) {
+            if (fetched >= server) sub.append(" · 全量 ").append(server).append(" 条");
+            else sub.append(" · 已扫 ").append(fetched).append("/").append(server);
+        } else if (!REPO.hasFullScan(s.dialogId) && !problem) {
+            sub.append(" · 仅窗口");
+        }
+        return new String[]{main.toString(), sub.toString()};
     }
 
     /** The "全量扫描 / 停止扫描" button in the header box. */
