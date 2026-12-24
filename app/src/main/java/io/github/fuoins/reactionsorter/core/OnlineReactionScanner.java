@@ -1,5 +1,8 @@
 package io.github.fuoins.reactionsorter.core;
 
+import android.content.Context;
+
+import java.lang.reflect.Array;
 import java.lang.reflect.Field;
 import java.lang.reflect.InvocationHandler;
 import java.lang.reflect.Method;
@@ -50,10 +53,13 @@ import io.github.fuoins.reactionsorter.util.Reflect;
  * {@code max_id} anchor (the newest id seen in the probe request) keeps the page boundaries
  * stable even if new messages arrive during the scan.
  *
- * <p>All host classes used here are in {@code org.telegram.tgnet.**} /
- * {@code org.telegram.messenger.*}, which Telegram's own proguard rules keep unobfuscated,
- * so names are stable across versions. The callback is a {@link Proxy} implementing the
- * host's {@code RequestDelegate} interface — no compile-time dependency on host classes.
+ * <p>The protocol layer used here lives in {@code org.telegram.tgnet.**}
+ * ({@code RequestDelegate}, {@code ConnectionsManager}, TL classes), which Telegram's own
+ * proguard rules always keep unobfuscated. Every dependency on {@code org.telegram.messenger.*}
+ * (selected account, MessagesController.getInputPeer) is optional: official Telegram 13.2+
+ * obfuscates that package, so {@link PeerResolver} and the account lookup fall back to
+ * structural / persisted sources. The callback is a {@link Proxy} implementing the host's
+ * {@code RequestDelegate} interface — no compile-time dependency on host classes.
  */
 public final class OnlineReactionScanner {
 
@@ -127,7 +133,7 @@ public final class OnlineReactionScanner {
         Object inputPeer;
         Field fPeer, fOffsetId, fOffsetDate, fAddOffset, fLimit, fMaxId, fMinId, fHash;
 
-        static Host create(ClassLoader loader, long dialogId) {
+        static Host create(ClassLoader loader, Object fragment, Context appContext, long dialogId) {
             Host h = new Host();
             h.loader = loader;
             try {
@@ -141,7 +147,7 @@ public final class OnlineReactionScanner {
                 return null;
             }
 
-            int account = selectedAccount(loader);
+            int account = selectedAccount(loader, appContext);
             try {
                 Class<?> cm = Class.forName("org.telegram.tgnet.ConnectionsManager", true, loader);
                 Method getInstance = findStatic(cm, "getInstance", int.class);
@@ -160,7 +166,7 @@ public final class OnlineReactionScanner {
                 return null;
             }
 
-            h.inputPeer = resolveInputPeer(loader, account, dialogId);
+            h.inputPeer = PeerResolver.inputPeer(loader, account, fragment, dialogId);
             if (h.inputPeer == null) {
                 LogX.i("online scan: cannot build InputPeer for dialog " + dialogId);
                 return null;
@@ -207,12 +213,20 @@ public final class OnlineReactionScanner {
 
     // ------------------------------------------------------------------ scan ---
 
-    public static Result scan(ClassLoader loader, long dialogId, int maxMessages,
+    /**
+     * @param loader     host class loader
+     * @param fragment   current chat screen object, used to rebuild the InputPeer when the
+     *                   host's messenger classes are obfuscated (see {@link PeerResolver})
+     * @param appContext host application context, used to read the persisted selected account
+     * @param dialogId   chat id (&gt; 0 user, &lt; 0 group / channel)
+     */
+    public static Result scan(ClassLoader loader, Object fragment, Context appContext,
+                              long dialogId, int maxMessages,
                               int concurrency, Cancel cancel, Progress progress) {
         if (loader == null || dialogId == 0L) {
             return failure("未识别当前聊天，无法向服务器请求历史消息");
         }
-        Host host = Host.create(loader, dialogId);
+        Host host = Host.create(loader, fragment, appContext, dialogId);
         if (host == null) {
             return failure("当前客户端未提供可用的在线历史接口，已回退本地消息库");
         }
@@ -485,28 +499,6 @@ public final class OnlineReactionScanner {
 
     // -------------------------------------------------------------- reflection ---
 
-    private static Object resolveInputPeer(ClassLoader loader, int account, long dialogId) {
-        try {
-            Class<?> mc = Class.forName("org.telegram.messenger.MessagesController", true, loader);
-            Method getInstance = findStatic(mc, "getInstance", int.class);
-            if (getInstance == null) return null;
-            Object controller = getInstance.invoke(null, account);
-            if (controller == null) return null;
-            for (Method m : Reflect.allMethods(mc)) {
-                if (!"getInputPeer".equals(m.getName())) continue;
-                Class<?>[] p = m.getParameterTypes();
-                if (p.length != 1 || p[0] != long.class) continue;
-                if (Modifier.isStatic(m.getModifiers())) continue;
-                m.setAccessible(true);
-                Object peer = m.invoke(controller, dialogId);
-                if (peer != null) return peer;
-            }
-        } catch (Throwable t) {
-            LogX.i("online scan: getInputPeer failed: " + t);
-        }
-        return null;
-    }
-
     private static Method findStatic(Class<?> type, String name, Class<?>... params) {
         try {
             Method m = type.getDeclaredMethod(name, params);
@@ -550,14 +542,62 @@ public final class OnlineReactionScanner {
         }
     }
 
-    private static int selectedAccount(ClassLoader loader) {
+    /**
+     * Active account index. First choice is {@code UserConfig.selectedAccount} (present in
+     * every fork and in official Telegram before 13.2). When {@code org.telegram.messenger}
+     * is obfuscated (official 13.2+) two independent fallbacks are used:
+     *
+     * <ol>
+     *   <li>Telegram persists the selection in its own prefs file {@code "userconfing"} under
+     *       the key {@code "selectedAccount"} (written by UserConfig.saveConfig):</li>
+     *   <li>the {@code ConnectionsManager.Instance} array (kept unobfuscated because the whole
+     *       class is kept by the host's proguard rules): {@code Instance[i]} is non-null only
+     *       for accounts that have been opened, so the highest non-null index is the most
+     *       recently added account (exact when only one account is used).</li>
+     * </ol>
+     */
+    private static int selectedAccount(ClassLoader loader, Context context) {
         try {
             Class<?> userConfig = Class.forName("org.telegram.messenger.UserConfig", true, loader);
             Field f = userConfig.getDeclaredField("selectedAccount");
             f.setAccessible(true);
-            return f.getInt(null);
+            return normalizeAccount(f.getInt(null));
+        } catch (Throwable ignored) {
+            // obfuscated host: try persisted / structural sources below
+        }
+        if (context != null) {
+            try {
+                int persisted = context.getSharedPreferences("userconfing", Context.MODE_PRIVATE)
+                        .getInt("selectedAccount", -1);
+                if (persisted >= 0) return persisted;
+            } catch (Throwable ignored) {
+                // prefs unavailable
+            }
+        }
+        int fromInstances = lastActiveAccount(loader);
+        return fromInstances >= 0 ? fromInstances : 0;
+    }
+
+    private static int normalizeAccount(int value) {
+        return Math.max(0, value);
+    }
+
+    /** Highest non-null index of {@code ConnectionsManager.Instance[]} (initialised accounts). */
+    private static int lastActiveAccount(ClassLoader loader) {
+        try {
+            Class<?> cm = Class.forName("org.telegram.tgnet.ConnectionsManager", true, loader);
+            Field f = cm.getDeclaredField("Instance");
+            f.setAccessible(true);
+            Object array = f.get(null);
+            if (array == null || !array.getClass().isArray()) return -1;
+            int best = -1;
+            int length = Array.getLength(array);
+            for (int i = 0; i < length; i++) {
+                if (Array.get(array, i) != null) best = i;
+            }
+            return best;
         } catch (Throwable t) {
-            return 0;
+            return -1;
         }
     }
 

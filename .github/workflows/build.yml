@@ -63,10 +63,30 @@ jobs:
 
       - name: Verify build outputs
         run: |
+          set -e
           ls -lh app/build/outputs/apk/debug app/build/outputs/apk/release
           test -f app/build/outputs/apk/debug/app-debug.apk
           test -f app/build/outputs/apk/release/app-release.apk
-          unzip -p app/build/outputs/apk/release/app-release.apk assets/xposed_init | grep -q 'HookEntry'
+          APK=app/build/outputs/apk/release/app-release.apk
+
+          # Legacy Xposed API 82 entry
+          unzip -p "$APK" assets/xposed_init | grep -q 'HookEntry'
+
+          # libxposed API 102 entry and metadata (LSPosed 2.x / Vector)
+          unzip -p "$APK" META-INF/xposed/java_init.list | grep -q 'ModernHookEntry'
+          unzip -p "$APK" META-INF/xposed/module.prop | grep -q 'targetApiVersion=102'
+          unzip -p "$APK" META-INF/xposed/scope.list | grep -q 'fork.risin42.nagramx'
+
+          # Entry classes and the libxposed service provider must be in the dex files
+          check_dex() {
+            for d in $(unzip -Z1 "$APK" | grep -E '^classes[0-9]*\.dex$'); do
+              if unzip -p "$APK" "$d" | grep -aq "$1"; then return 0; fi
+            done
+            return 1
+          }
+          check_dex 'Lio/github/fuoins/reactionsorter/ModernHookEntry;'
+          check_dex 'Lio/github/fuoins/reactionsorter/HookEntry;'
+          check_dex 'Lio/github/libxposed/service/XposedProvider;'
 
       - name: Upload APK artifacts
         uses: actions/upload-artifact@v4

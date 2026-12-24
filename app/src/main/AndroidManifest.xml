@@ -1,16 +1,21 @@
 <?xml version="1.0" encoding="utf-8"?>
-<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
 
     <!-- No permissions and no internet access: the module only reads in-memory messages
          of the host app and never stores or transmits them. -->
 
     <application
+        android:name=".settings.ModuleApp"
         android:allowBackup="true"
+        android:description="@string/xposed_description"
         android:icon="@android:drawable/ic_menu_sort_alphabetically"
         android:label="@string/app_name"
         android:theme="@style/AppTheme">
 
-        <!-- Xposed / LSPosed module declaration -->
+        <!-- Legacy Xposed API 82 (LSPosed 1.x and other classic frameworks) module declaration.
+             Current frameworks (libxposed API 102) read META-INF/xposed/module.prop,
+             java_init.list (ModernHookEntry) and scope.list from the APK instead. -->
         <meta-data
             android:name="xposedmodule"
             android:value="true" />
@@ -23,6 +28,17 @@
         <meta-data
             android:name="xposedscope"
             android:resource="@array/module_scope" />
+
+        <!-- libxposed service endpoint (io.github.libxposed:service:102.0.0). The library is
+             vendored as a jar, so its manifest entry is declared here: the framework
+             (LSPosed 2.x / Vector) binds to this provider to hand the module app the
+             XposedService used for the remote preference store. On legacy frameworks the
+             provider simply never receives anything. -->
+        <provider
+            android:name="io.github.libxposed.service.XposedProvider"
+            android:authorities="${applicationId}.XposedService"
+            android:exported="true"
+            tools:ignore="ExportedContentProvider" />
 
         <activity
             android:name=".settings.SettingsActivity"

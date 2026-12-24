@@ -26,12 +26,24 @@ public final class ReactionCounter {
 
     private ReactionCounter() {}
 
+    /**
+     * The raw {@code TLRPC.Message} behind a {@code MessageObject}. Tries the field name first
+     * (kept by forks such as Nagram XF, and by official builds before 13.2) and falls back to
+     * structure — the official client has obfuscated {@code org.telegram.messenger.*} since
+     * 13.2.0, so both the field name and the class name may be renamed there.
+     */
+    public static Object ownerOf(Object messageObject) {
+        if (messageObject == null) return null;
+        Object owner = Reflect.getByName(messageObject, "messageOwner");
+        if (owner == null) owner = findOwnerStructurally(messageObject);
+        return owner;
+    }
+
     /** Returns {@code null} when the object is not a usable message. */
     public static MessageSnapshot extract(Object messageObject) {
         if (messageObject == null) return null;
 
-        Object owner = Reflect.getByName(messageObject, "messageOwner");
-        if (owner == null) owner = findOwnerStructurally(messageObject);
+        Object owner = ownerOf(messageObject);
         if (owner == null) return null;
 
         int fallbackId = 0;

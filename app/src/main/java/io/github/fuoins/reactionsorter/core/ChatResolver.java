@@ -73,25 +73,53 @@ public final class ChatResolver {
             return fragmentClassName;
         }
 
+        /** The live chat screen object (weakly referenced), or {@code null} once gone. */
+        public Object fragment() {
+            return fragmentRef.get();
+        }
+
         /**
          * Id of the chat currently on screen. {@code TLRPC.Message.dialog_id} is a custom
          * (non-serialised) field that MessageObject fills in while messages are live in
          * memory, so it is the most reliable way to select the right rows from the local
          * message database. Returns 0 when it cannot be determined.
+         *
+         * <p>The owner message is looked up structurally when the {@code messageOwner} field
+         * has been renamed (official Telegram 13.2+ obfuscates {@code org.telegram.messenger}),
+         * and when {@code dialog_id} itself is missing the id is derived from the peer that
+         * every {@code TLRPC.Message} carries ({@code peer_id.user_id} / {@code chat_id} /
+         * {@code channel_id} → dialog id, the same mapping as MessageObject.getDialogId).
          */
         public long dialogId() {
             int checked = 0;
             try {
                 for (Object messageObject : currentMessages()) {
                     if (++checked > 20) break;
-                    Object owner = Reflect.getByName(messageObject, "messageOwner");
-                    if (owner == null) continue;
-                    long id = Reflect.getLong(owner, "dialog_id");
+                    long id = dialogIdOf(messageObject);
                     if (id != 0L) return id;
                 }
             } catch (Throwable t) {
                 LogX.d("dialogId lookup failed: " + t);
             }
+            return 0L;
+        }
+
+        private static long dialogIdOf(Object messageObject) {
+            Object owner = ReactionCounter.ownerOf(messageObject);
+            if (owner == null) return 0L;
+            long id = Reflect.getLong(owner, "dialog_id");
+            if (id != 0L) return id;
+            return dialogIdFromPeer(Reflect.getByName(owner, "peer_id"));
+        }
+
+        private static long dialogIdFromPeer(Object peer) {
+            if (peer == null) return 0L;
+            long userId = Reflect.getLong(peer, "user_id");
+            if (userId != 0L) return userId;
+            long chatId = Reflect.getLong(peer, "chat_id");
+            if (chatId != 0L) return -chatId;
+            long channelId = Reflect.getLong(peer, "channel_id");
+            if (channelId != 0L) return -channelId;
             return 0L;
         }
 

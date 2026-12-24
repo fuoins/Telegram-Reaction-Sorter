@@ -110,7 +110,10 @@ public final class SettingsActivity extends Activity {
     }
 
     private void load() {
-        SharedPreferences prefs = ModulePrefs.local(this);
+        // Under a libxposed API 102 framework the values live in the framework's remote
+        // preference store (see RemotePrefsSync); otherwise (and as the always-present
+        // backup for legacy frameworks) they come from the local file.
+        SharedPreferences prefs = RemotePrefsSync.forSettings(this);
         enabled.setChecked(prefs.getBoolean(ModulePrefs.KEY_ENABLED, true));
         menuEntry.setChecked(prefs.getBoolean(ModulePrefs.KEY_MENU_ENTRY, true));
         showFab.setChecked(prefs.getBoolean(ModulePrefs.KEY_SHOW_FAB, false));
@@ -161,7 +164,14 @@ public final class SettingsActivity extends Activity {
                         digits(onlineConcurrency, ModulePrefs.DEFAULT_ONLINE_CONCURRENCY))
                 .apply();
         ModulePrefs.markDirty();
-        Toast.makeText(this, "已保存", Toast.LENGTH_SHORT).show();
+        // Mirror the values into the libxposed remote store when a service is connected;
+        // otherwise remember to push on the next bind (ModuleApp.onServiceBind).
+        boolean synced = false;
+        if (ModuleApp.service() != null) {
+            synced = RemotePrefsSync.pushLocalToRemote(ModuleApp.service(), ModulePrefs.local(this));
+        }
+        if (!synced) RemotePrefsSync.markPending(this);
+        Toast.makeText(this, synced ? "已保存，并同步到 Xposed 框架" : "已保存", Toast.LENGTH_SHORT).show();
     }
 
     private static String digits(EditText field, int fallback) {

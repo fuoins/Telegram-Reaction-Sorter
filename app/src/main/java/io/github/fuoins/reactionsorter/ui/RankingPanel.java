@@ -639,7 +639,8 @@ public final class RankingPanel {
             OnlineReactionScanner.Result online;
             try {
                 online = OnlineReactionScanner.scan(
-                        s.loader, s.dialogId, s.scanLimit, s.onlineConcurrency,
+                        s.loader, s.handle.fragment(), s.activity.getApplicationContext(),
+                        s.dialogId, s.scanLimit, s.onlineConcurrency,
                         () -> stopped(),
                         (incremental, fetched, total, reacted, hint) -> {
                             if (stopped()) return false;

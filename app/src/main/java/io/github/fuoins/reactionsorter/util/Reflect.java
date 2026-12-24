@@ -137,7 +137,8 @@ public final class Reflect {
         String n = type.getName();
         return n.startsWith("org.telegram")
                 || n.startsWith("tw.nekomimi") || n.startsWith("uz.unnarsx")
-                || n.startsWith("nu.gpu") || n.startsWith("xyz.nextalone")
+                || n.startsWith("nu.gpu") || n.startsWith("fork.risin42")
+                || n.startsWith("xyz.nextalone")
                 || n.startsWith("momo.gram") || n.startsWith("org.forkgram")
                 || n.startsWith("it.belloworld") || n.startsWith("ir.ilmili")
                 || n.startsWith("ua.entaytion") || n.startsWith("org.telegram.plus")

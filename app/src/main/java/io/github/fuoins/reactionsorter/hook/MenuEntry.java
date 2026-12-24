@@ -7,22 +7,23 @@ import android.graphics.drawable.Drawable;
 import android.text.TextUtils;
 import android.util.TypedValue;
 import android.view.Gravity;
+import android.view.KeyEvent;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.ViewParent;
+import android.view.ViewTreeObserver;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.PopupWindow;
 import android.widget.TextView;
 
 import java.lang.ref.WeakReference;
+import java.lang.reflect.Method;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Deque;
 import java.util.List;
 import java.util.Locale;
-
-import de.robv.android.xposed.XC_MethodHook;
-import de.robv.android.xposed.XposedHelpers;
 
 import io.github.fuoins.reactionsorter.core.ChatResolver;
 import io.github.fuoins.reactionsorter.settings.ModulePrefs;
@@ -33,27 +34,45 @@ import io.github.fuoins.reactionsorter.util.LogX;
  * Adds a "回应排行" item to the chat's three-dot (overflow) menu, in the same place where
  * Telegram puts its own search entry.
  *
- * <p>Telegram builds that menu with {@code ActionBarMenuSubItem} views inside an
- * {@code ActionBarPopupWindow} (a {@link PopupWindow} subclass). Its class name is
- * obfuscated, so instead of hooking a named class we hook the <b>framework</b> methods
- * {@code PopupWindow.showAsDropDown / showAtLocation} — those can never be renamed — and
- * locate the menu purely by structure:
+ * <p>Telegram builds that menu with {@code ActionBarMenuSubItem} rows. Two presentation
+ * mechanisms exist and both are supported through <b>framework</b> methods only (those can
+ * never be renamed by R8, unlike the host's own classes):
  *
  * <ul>
- *   <li>a vertical group holding at least three clickable rows, each with a labelled TextView;</li>
- *   <li>the popup is anchored near the top of the screen (the action bar, not the input field);</li>
- *   <li>the current Activity resolves to a real chat screen ({@link ChatResolver});</li>
- *   <li>it is not the text-formatting popup (bold / italic / mono / ...).</li>
+ *   <li><b>Legacy popup (older clients):</b> the rows live in an {@code ActionBarPopupWindow}
+ *       (a {@link PopupWindow} subclass) shown with {@code PopupWindow.showAsDropDown /
+ *       showAtLocation}.</li>
+ *   <li><b>Floating overlay (Telegram 13.x, Nagram XF):</b> the same popup layout is put into a
+ *       {@code SimpleActionBarMenuOverlay} (a FrameLayout laid over the screen) by
+ *       {@code ViewGroup.addView(View, int, LayoutParams)} instead of a PopupWindow. That
+ *       overload is the funnel every {@code addView} variant goes through.</li>
  * </ul>
  *
- * The injected row copies the padding, text size, colours and selector drawable from an
+ * <p>In both cases the menu is recognised purely by structure, never by class or resource name:
+ * <ul>
+ *   <li>a vertical group holding at least three clickable rows, each with a labelled TextView;</li>
+ *   <li>anchored near the top of the screen (the action bar, not the input field / bottom bar);</li>
+ *   <li>the current Activity resolves to a real chat screen ({@link ChatResolver});</li>
+ *   <li>it is the chat overflow menu (has a search row or many rows) and not a formatting menu
+ *       or some small in-chat pill menu.</li>
+ * </ul>
+ *
+ * <p>The injected row copies the padding, text size, colours and selector drawable from an
  * existing official row, so it looks native without depending on any host resource id or
  * obfuscated class name. Every step is wrapped so a mismatch can never break the host menu.
+ *
+ * <p>Closing the menu after a tap differs per mechanism and is passed in as a {@code Runnable}:
+ * popup → {@code dismiss()}; overlay → send KEYCODE_BACK to the overlay, which closes it the
+ * same way a back press does.
  */
 public final class MenuEntry {
 
     private static final String TAG = "reaction_sorter_menu_item";
     private static final int MIN_ITEMS = 3;
+    /** Views examined when looking for the row container inside a popup / overlay content. */
+    private static final int FULL_SCAN_BUDGET = 400;
+    /** Cheaper budget used as a pre-filter before the view is attached. */
+    private static final int PRE_SCAN_BUDGET = 160;
 
     /** Words that identify the text-formatting popup, which must never receive our item. */
     private static final String[] FORMAT_WORDS = {
@@ -67,47 +86,78 @@ public final class MenuEntry {
 
     private MenuEntry() {}
 
-    public static void install(final ClassLoader loader) {
-        XC_MethodHook hook = new XC_MethodHook() {
+    public static void install(final ClassLoader loader, HookEngine engine) {
+        if (engine == null) return;
+
+        // ---- legacy path: the overflow menu is a PopupWindow ----------------------------
+        HookEngine.Listener popupHook = new HookEngine.Listener() {
             @Override
-            protected void beforeHookedMethod(MethodHookParam param) {
+            public void before(HookEngine.Event event) {
                 // Never let an unexpected host layout escape as an exception: that would
                 // abort the original showAsDropDown call and break the whole menu.
                 try {
-                    if (param.thisObject instanceof PopupWindow) {
-                        inject((PopupWindow) param.thisObject, loader,
-                                param.method.getName(), param.args);
+                    if (event.thisObject instanceof PopupWindow) {
+                        injectPopup((PopupWindow) event.thisObject, loader,
+                                event.methodName(), event.args);
                     }
                 } catch (Throwable t) {
-                    LogX.d("menu inject skipped: " + t);
+                    LogX.d("menu inject (popup) skipped: " + t);
                 }
             }
         };
-
         // Three framework overloads are used across Telegram versions / menu positions.
-        hookOne("showAsDropDown", hook, View.class, int.class, int.class);
-        hookOne("showAsDropDown", hook, View.class, int.class, int.class, int.class);
-        hookOne("showAtLocation", hook, View.class, int.class, int.class, int.class);
+        hookPopup(engine, "showAsDropDown", popupHook, View.class, int.class, int.class);
+        hookPopup(engine, "showAsDropDown", popupHook, View.class, int.class, int.class, int.class);
+        hookPopup(engine, "showAtLocation", popupHook, View.class, int.class, int.class, int.class);
+
+        // ---- current path: the overflow menu is a floating overlay ----------------------
+        // SimpleActionBarMenuOverlay.open(...) puts the menu layout into itself with
+        // addView(content, LayoutParams) → ViewGroup.addView(View, int, LayoutParams).
+        try {
+            Method addView = ViewGroup.class.getDeclaredMethod("addView",
+                    View.class, int.class, ViewGroup.LayoutParams.class);
+            try {
+                addView.setAccessible(true);
+            } catch (Throwable ignored) {
+                // hooking itself does not need accessibility
+            }
+            engine.hook(addView, new HookEngine.Listener() {
+                @Override
+                public void before(HookEngine.Event event) {
+                    try {
+                        Object first = event.args.length > 0 ? event.args[0] : null;
+                        if (!(first instanceof ViewGroup)) return;
+                        onMenuViewAdded((ViewGroup) first, loader);
+                    } catch (Throwable t) {
+                        LogX.d("menu inject (overlay) skipped: " + t);
+                    }
+                }
+            });
+        } catch (Throwable t) {
+            LogX.d("cannot hook ViewGroup.addView: " + t);
+        }
     }
 
-    private static void hookOne(String name, XC_MethodHook hook, Class<?>... params) {
+    private static void hookPopup(HookEngine engine, String name, HookEngine.Listener hook,
+                                  Class<?>... params) {
         try {
-            XposedHelpers.findAndHookMethod(PopupWindow.class, name,
-                    concat(params, hook));
+            Method m = PopupWindow.class.getDeclaredMethod(name, params);
+            try {
+                m.setAccessible(true);
+            } catch (Throwable ignored) {
+                // hooking itself does not need accessibility
+            }
+            engine.hook(m, hook);
         } catch (Throwable t) {
             LogX.d("cannot hook PopupWindow." + name + "/" + params.length + ": " + t);
         }
     }
 
-    private static Object[] concat(Class<?>[] types, XC_MethodHook hook) {
-        Object[] args = new Object[types.length + 1];
-        System.arraycopy(types, 0, args, 0, types.length);
-        args[types.length] = hook;
-        return args;
-    }
+    // --------------------------------------------------------------- entry points ---
 
-    private static void inject(PopupWindow popup, ClassLoader loader,
-                               String method, Object[] args) {
+    /** Legacy PopupWindow path. */
+    private static void injectPopup(PopupWindow popup, ClassLoader loader,
+                                    String method, Object[] args) {
         if (!ModulePrefs.isEnabled() || !ModulePrefs.menuEntryEnabled()) return;
         View content = popup.getContentView();
         if (content == null) return;
@@ -118,27 +168,106 @@ public final class MenuEntry {
         // Cheap structural filters first; ChatResolver walks the object graph, so only run
         // it once the popup really looks like a top-anchored, labelled overflow menu.
         if (!topAnchored(activity, method, args)) return;
-        ViewGroup container = findMenuContainer(content);
+        injectInto(activity, content, loader, new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    popup.dismiss();
+                } catch (Throwable ignored) {
+                    // Dismiss is best-effort; the panel is still usable.
+                }
+            }
+        });
+    }
+
+    /**
+     * Overlay path. Called from the {@code ViewGroup.addView} hook before the overlay content
+     * is attached to the window. Geometry is only meaningful after the first layout pass, so
+     * the real work is deferred to the pre-draw callback of the newly added content.
+     */
+    private static void onMenuViewAdded(final ViewGroup content, final ClassLoader loader) {
+        if (!ModulePrefs.isEnabled() || !ModulePrefs.menuEntryEnabled()) return;
+        // Pre-filter: the subtree must already contain a menu-like group of labelled rows.
+        // (Rows are filled by layoutLazyItems() before the overlay opens.)
+        if (findMenuContainer(content, PRE_SCAN_BUDGET) == null) return;
+
+        final ViewTreeObserver vto = content.getViewTreeObserver();
+        vto.addOnPreDrawListener(new ViewTreeObserver.OnPreDrawListener() {
+            @Override
+            public boolean onPreDraw() {
+                try {
+                    content.getViewTreeObserver().removeOnPreDrawListener(this);
+                } catch (Throwable ignored) {
+                    // observer may already be gone
+                }
+                try {
+                    injectOverlay(content, loader);
+                } catch (Throwable t) {
+                    LogX.d("menu inject (overlay) skipped: " + t);
+                }
+                return true;
+            }
+        });
+    }
+
+    /** Overlay path, runs right before the menu's first frame (view is attached and laid out). */
+    private static void injectOverlay(final ViewGroup content, ClassLoader loader) {
+        if (!ModulePrefs.isEnabled() || !ModulePrefs.menuEntryEnabled()) return;
+        Activity activity = activityOf(content.getContext());
+        if (activity == null || activity.isFinishing()) return;
+        // Top-anchored menus only: the chat's three-dot menu drops from the action bar.
+        if (!topAnchoredContainer(content, activity)) return;
+        injectInto(activity, content, loader, new Runnable() {
+            @Override
+            public void run() {
+                // Closing SimpleActionBarMenuOverlay: its dispatchKeyEvent() treats an
+                // ACTION_UP of KEYCODE_BACK as "close" (exactly what a back press does).
+                ViewParent parent = content.getParent();
+                if (parent instanceof View) {
+                    try {
+                        ((View) parent).dispatchKeyEvent(
+                                new KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_BACK));
+                    } catch (Throwable ignored) {
+                        // best effort; the overlay closes on the next outside tap anyway
+                    }
+                }
+            }
+        });
+    }
+
+    private static void injectInto(Activity activity, View content, ClassLoader loader,
+                                   Runnable dismiss) {
+        ViewGroup container = findMenuContainer(content, FULL_SCAN_BUDGET);
         if (container == null || container.findViewWithTag(TAG) != null) return;
         List<View> items = menuItems(container);
         if (items.size() < MIN_ITEMS) return;
         List<String> labels = labels(items);
         if (isFormattingMenu(labels)) return;
+        if (!looksLikeOverflowMenu(labels)) return;
         if (!inChat(activity, loader)) return;
 
         View sample = items.get(0);
         TextView sampleText = firstTextView(sample);
-        View row = buildRow(activity, popup, loader, sample, sampleText);
+        View row = buildRow(activity, dismiss, loader, sample, sampleText);
         int index = insertIndex(container, items, labels);
         container.addView(row, Math.min(index, container.getChildCount()));
         content.requestLayout();
         content.invalidate();
-        LogX.i("injected ranking item into overflow menu ("
-                + items.size() + " existing rows)");
+        LogX.i("injected ranking item into overflow menu (" + items.size() + " existing rows)");
     }
 
-    private static View buildRow(Activity activity, PopupWindow popup, ClassLoader loader,
-                                 View sample, TextView sampleText) {
+    /** The chat overflow menu always carries a search row or a long list of actions; small
+     *  in-chat pill/attach menus do not. */
+    private static boolean looksLikeOverflowMenu(List<String> labels) {
+        for (String label : labels) {
+            String lower = label.toLowerCase(Locale.ROOT);
+            if (lower.contains("搜索") || lower.contains("search")) return true;
+        }
+        return labels.size() >= 6;
+    }
+
+    private static View buildRow(final Activity activity, final Runnable dismiss,
+                                 final ClassLoader loader, View sample, TextView sampleText) {
         FrameLayout row = new FrameLayout(activity);
         row.setTag(TAG);
 
@@ -184,13 +313,18 @@ public final class MenuEntry {
 
         row.setClickable(true);
         row.setFocusable(true);
-        row.setOnClickListener(v -> {
-            try {
-                popup.dismiss();
-            } catch (Throwable ignored) {
-                // Dismiss is best-effort; the panel is still usable.
+        row.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                if (dismiss != null) {
+                    try {
+                        dismiss.run();
+                    } catch (Throwable ignored) {
+                        // Dismiss is best-effort; the panel is still usable.
+                    }
+                }
+                RankingPanel.open(activity, loader);
             }
-            RankingPanel.open(activity, loader);
         });
         return row;
     }
@@ -240,6 +374,23 @@ public final class MenuEntry {
         }
     }
 
+    /**
+     * Overlay variant of {@link #topAnchored}: checks where the menu content ended up on
+     * screen. Called after layout, so the position is real; an unlaid-out view (0, 0) is
+     * treated as "unknown → accept".
+     */
+    private static boolean topAnchoredContainer(View container, Activity activity) {
+        try {
+            int[] loc = new int[2];
+            container.getLocationOnScreen(loc);
+            if (loc[1] <= 0 || container.getWidth() <= 0) return true;
+            int limit = (int) (activity.getResources().getDisplayMetrics().heightPixels * 0.34f);
+            return loc[1] <= limit;
+        } catch (Throwable t) {
+            return true;
+        }
+    }
+
     private static boolean inChat(Activity activity, ClassLoader loader) {
         long now = System.currentTimeMillis();
         Activity last = cachedActivity == null ? null : cachedActivity.get();
@@ -259,13 +410,12 @@ public final class MenuEntry {
         return ok;
     }
 
-    /** Depth-first search for the vertical group that holds the most labelled, clickable rows. */
-    private static ViewGroup findMenuContainer(View root) {
+    /** Breadth-first search for the vertical group that holds the most labelled, clickable rows. */
+    private static ViewGroup findMenuContainer(View root, int budget) {
         Deque<View> queue = new ArrayDeque<>();
         queue.add(root);
         ViewGroup best = null;
         int bestScore = 0;
-        int budget = 400;
         while (!queue.isEmpty() && budget-- > 0) {
             View view = queue.poll();
             if (!(view instanceof ViewGroup)) continue;

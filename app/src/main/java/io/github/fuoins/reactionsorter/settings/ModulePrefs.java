@@ -3,15 +3,35 @@ package io.github.fuoins.reactionsorter.settings;
 import android.content.Context;
 import android.content.SharedPreferences;
 
-import de.robv.android.xposed.XSharedPreferences;
 import io.github.fuoins.reactionsorter.core.ReactionRanker;
 import io.github.fuoins.reactionsorter.util.LogX;
 
 /**
- * Preferences written by the module's own SettingsActivity and read from the hooked process
- * through XSharedPreferences (LSPosed makes the module's prefs readable to the host).
+ * Preferences written by the module's own SettingsActivity and read from the hooked process.
+ *
+ * <p>How the hooked process reads them depends on the framework:
+ * <ul>
+ *   <li>legacy Xposed API (LSPosed 1.x): {@code XSharedPreferences} on the module app's own
+ *       {@code shared_prefs/module_prefs.xml} — see {@link LegacyPrefsSource};</li>
+ *   <li>libxposed API 102 (current LSPosed / Vector): {@code XposedInterface.getRemotePreferences},
+ *       which is backed by the framework daemon rather than the module app's files — see
+ *       {@link ModernPrefsSource}. The settings screen writes to that same remote group through
+ *       the libxposed service connection in {@link ModuleApp} / {@link RemotePrefsSync}.</li>
+ * </ul>
+ * The source is installed once by the framework entry point. Without a source (e.g. inside the
+ * settings app itself) every getter returns its default.
  */
 public final class ModulePrefs {
+
+    /** Pluggable backend of the preference values read in the hooked process. */
+    public interface PrefsSource {
+        /** Re-read the underlying store (cheap; called at most once per cache TTL). */
+        void refresh();
+
+        boolean getBoolean(String key, boolean defaultValue);
+
+        String getString(String key, String defaultValue);
+    }
 
     public static final String MODULE_PACKAGE = "io.github.fuoins.reactionsorter";
     public static final String PREFS_NAME = "module_prefs";
@@ -38,6 +58,7 @@ public final class ModulePrefs {
             ReactionRanker.SortMode.REACTIONS_DESC;
 
     private static final long CACHE_TTL_MS = 3_000L;
+    private static volatile PrefsSource source;
     private static volatile long lastRead;
     private static volatile ReactionRanker.Options cachedOptions;
     private static volatile ReactionRanker.SortMode cachedSortMode = DEFAULT_SORT_MODE;
@@ -62,36 +83,61 @@ public final class ModulePrefs {
         return writer(context);
     }
 
-    private static XSharedPreferences reader() {
-        XSharedPreferences prefs = new XSharedPreferences(MODULE_PACKAGE, PREFS_NAME);
-        prefs.reload();
-        return prefs;
+    public static void installSource(PrefsSource value) {
+        source = value;
+        lastRead = 0L;
     }
 
     private static synchronized void refreshIfStale() {
         long now = System.currentTimeMillis();
         if (cachedOptions != null && now - lastRead < CACHE_TTL_MS) return;
-        XSharedPreferences prefs = reader();
-        cachedEnabled = prefs.getBoolean(KEY_ENABLED, true);
-        cachedShowFab = prefs.getBoolean(KEY_SHOW_FAB, false);
-        cachedMenuEntry = prefs.getBoolean(KEY_MENU_ENTRY, true);
-        cachedAutoFullScan = prefs.getBoolean(KEY_AUTO_FULL_SCAN, true);
-        cachedOnlineScan = prefs.getBoolean(KEY_ONLINE_SCAN, true);
+        PrefsSource prefs = source;
+        if (prefs != null) {
+            try {
+                prefs.refresh();
+            } catch (Throwable t) {
+                LogX.d("prefs refresh failed: " + t);
+            }
+        }
+        cachedEnabled = bool(prefs, KEY_ENABLED, true);
+        cachedShowFab = bool(prefs, KEY_SHOW_FAB, false);
+        cachedMenuEntry = bool(prefs, KEY_MENU_ENTRY, true);
+        cachedAutoFullScan = bool(prefs, KEY_AUTO_FULL_SCAN, true);
+        cachedOnlineScan = bool(prefs, KEY_ONLINE_SCAN, true);
         cachedSortMode = ReactionRanker.SortMode.parse(
-                prefs.getString(KEY_SORT_MODE, DEFAULT_SORT_MODE.name()), DEFAULT_SORT_MODE);
-        cachedScanLimit = parseNonNegative(prefs.getString(KEY_SCAN_LIMIT,
+                string(prefs, KEY_SORT_MODE, DEFAULT_SORT_MODE.name()), DEFAULT_SORT_MODE);
+        cachedScanLimit = parseNonNegative(string(prefs, KEY_SCAN_LIMIT,
                 String.valueOf(DEFAULT_SCAN_LIMIT)), DEFAULT_SCAN_LIMIT);
-        cachedOnlineConcurrency = parseNonNegative(prefs.getString(KEY_ONLINE_CONCURRENCY,
+        cachedOnlineConcurrency = parseNonNegative(string(prefs, KEY_ONLINE_CONCURRENCY,
                 String.valueOf(DEFAULT_ONLINE_CONCURRENCY)), DEFAULT_ONLINE_CONCURRENCY);
         ReactionRanker.Options options = new ReactionRanker.Options();
-        options.descending = prefs.getBoolean(KEY_DESCENDING, true);
-        options.onlyReacted = prefs.getBoolean(KEY_ONLY_REACTED, true);
-        options.mergeAlbums = prefs.getBoolean(KEY_MERGE_ALBUMS, true);
-        options.minReactions = parseNonNegative(prefs.getString(KEY_MIN_REACTIONS, "1"), 1);
-        options.topN = parseNonNegative(prefs.getString(KEY_TOP_N, "0"), 0);
+        options.descending = bool(prefs, KEY_DESCENDING, true);
+        options.onlyReacted = bool(prefs, KEY_ONLY_REACTED, true);
+        options.mergeAlbums = bool(prefs, KEY_MERGE_ALBUMS, true);
+        options.minReactions = parseNonNegative(string(prefs, KEY_MIN_REACTIONS, "1"), 1);
+        options.topN = parseNonNegative(string(prefs, KEY_TOP_N, "0"), 0);
         cachedOptions = options;
-        LogX.setVerbose(prefs.getBoolean(KEY_VERBOSE, false));
+        LogX.setVerbose(bool(prefs, KEY_VERBOSE, false));
         lastRead = now;
+    }
+
+    private static boolean bool(PrefsSource prefs, String key, boolean fallback) {
+        if (prefs == null) return fallback;
+        try {
+            return prefs.getBoolean(key, fallback);
+        } catch (Throwable t) {
+            return fallback;
+        }
+    }
+
+    private static String string(PrefsSource prefs, String key, String fallback) {
+        if (prefs == null) return fallback;
+        try {
+            String value = prefs.getString(key, fallback);
+            return value == null ? fallback : value;
+        } catch (Throwable t) {
+            return fallback;
+        }
     }
 
     private static int parseNonNegative(String raw, int fallback) {

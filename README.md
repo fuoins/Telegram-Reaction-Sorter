@@ -4,6 +4,8 @@
 
 > 像**聊天内搜索**一样使用回应排行：在聊天右上角「三个点」菜单里点「回应排行」，状态显示在**频道名下方**，用官方样式底栏的**上一个 / 下一个**依次定位到消息，切换**按回应数排序**，点「**以列表显示**」按当前排序方式以官方搜索结果那种列表查看每条消息的回应明细。
 
+**适配（0.6.0）**：同时支持**旧版 Xposed API 82**（LSPosed 1.x / LSPatch 等）与**新版 libxposed API 102**（LSPosed 2.x / Vector 2.2），并适配了 **Nagram XF**（包名 `fork.risin42.nagramx`）、**最新官方 Telegram（13.4.x）** 及 Nagram XF 等 13.x 分支：新版客户端把三点菜单改成了**悬浮层**而不是 PopupWindow，官方 Telegram 13.2.0 起也不再保留 `org.telegram.messenger.*` 的类名——这两处都做了对应适配（见下文）。
+
 **核心能力（0.5.0）**：分页读取**服务器上该聊天的全部消息**的回应数，而不是只读客户端本地缓存过的那一小段。做法是调用 Telegram 自己的 `messages.getHistory`——它返回的永远是**消息元数据**（文本、媒体引用、以及完整的表情回应），图片/视频/文件的内容走完全独立的下载通道。因此可以快速把整个频道的历史消息回应数全部拿到，且**不下载任何一张图片或一段视频、不写入本地库、不改变聊天界面**。
 
 - 🌐 **在线全量（默认开）**：`messages.getHistory` 并行分页，每页 100 条，用 `add_offset` 直接寻址每一页，页与页之间互不依赖 → 大频道也很快；读取服务器报告的 `messagesSlice.count` 得到「共 N 条」
@@ -91,14 +93,23 @@
 
 1. 从 decor 做受限 BFS，找屏幕顶部、子树里有 ≥2 个文本 View 的容器（标题区），取最靠下、最靠左的那个当副标题；
 2. 按方法签名 `setText(CharSequence)` 识别（`SimpleTextView` 返回 `boolean`、`AnimatedTextView` 返回 `void`，两者都覆盖）；
-3. 用 `XposedBridge.hookMethod` 拦截，仅在 `thisObject` 是该副标题 View 时替换参数——宿主会不断刷新副标题，所以必须 hook 而非只调一次；
+3. 通过当前生效的 hook 引擎（旧入口 `LegacyHookEngine` = API 82，新入口 `ModernHookEngine` = libxposed API 102）拦截这些 `setText` 方法，仅在 `thisObject` 是该副标题 View 时替换参数——宿主会不断刷新副标题，所以必须 hook 而非只调一次；
 4. 关闭面板时 `unhook` 并恢复原文与可见性。文案由纯 Java `InfoText` 生成，硬上限 22 字符。
 
 配色由 `HostTheme` 沿 parent 链找到官方 ActionBar 的 `ColorDrawable` 背景色再由亮度推深浅；字符串和图标通过 `getIdentifier` 按**资源名**取宿主的本地化文案与 artwork。找不到标题区时静默跳过状态显示，**绝不回退成自造顶栏**——完整汇总仍在列表头部。
 
 ### 三点菜单是怎么注入的
 
-三点菜单由 `ActionBarPopupWindow`（**`PopupWindow` 子类**）显示。`org.telegram.ui.ActionBar.*` 会被混淆，但 `android.widget.PopupWindow` 是框架类、名字永远不变。`MenuEntry` hook 框架方法 `showAsDropDown` / `showAtLocation`，纯靠结构定位：≥3 个可点击带文字行的竖直容器 + 锚点在屏幕顶部 + 当前是真实聊天界面 + 排除格式菜单关键词 + tag 去重。注入行复制官方行的 padding、字号/字色/字体、selector 背景和高度，不依赖宿主资源 id 或混淆类名。
+`org.telegram.ui.ActionBar.*` 会被混淆，但 **Android 框架类的方法名永远不会被改名**，所以 `MenuEntry` 只 hook 框架方法，两条路径都覆盖：
+
+| 客户端 | 菜单怎么显示 | hook 的框架方法 | 怎么定位 |
+| --- | --- | --- | --- |
+| 旧版（≤ Telegram 12.x） | `ActionBarPopupWindow`（`PopupWindow` 子类） | `PopupWindow.showAsDropDown` / `showAtLocation` | 锚点/弹出位置在屏幕顶部 + 结构判定 |
+| 新版（Telegram 13.x、Nagram XF 13.4.6） | `SimpleActionBarMenuOverlay` 悬浮层（`ChatActivity` 给三点菜单设了 `setSubMenuOverlayProvider`，`toggleSubMenu()` 先走 overlay，不再显示 PopupWindow） | `ViewGroup.addView(View, int, LayoutParams)`（所有 `addView` 重载最终都走它） | 菜单内容 `addView` 到 overlay 时做结构预筛；首帧前（`OnPreDraw`）再校验位置与聊天上下文并注入 |
+
+结构判定对两条路径一致：≥3 个可点击带文字行的竖直容器 + 排除格式菜单关键词 + 像聊天溢出菜单（含「搜索/Search」行或 ≥6 行，排除小的 pill / 附件面板菜单）+ 当前是真实聊天界面（`ChatResolver`）+ tag 去重。注入行复制官方行的 padding、字号/字色/字体、selector 背景和高度，不依赖宿主资源 id 或混淆类名。
+
+点「回应排行」后怎么关菜单：popup 路径调 `dismiss()`；overlay 路径向 overlay 派发 `KEYCODE_BACK` 的 `ACTION_UP`（`SimpleActionBarMenuOverlay.dispatchKeyEvent` 正是这样响应返回键关闭菜单的）。overlay 的 `finish()` 不会把菜单内容从 overlay 里移除（只 `GONE`），所以同一个聊天界面里注入行只需加一次、之后反复打开都在。
 
 > 悬浮按钮保留为**兼容回退**，默认关闭：某些 fork 若改写了菜单实现，可在模块设置里打开。
 
@@ -109,19 +120,28 @@
 关键前提是 Telegram 官方 `TMessagesProj/proguard-rules.pro`：
 
 ```proguard
--keep class org.telegram.tgnet.**     { *; }   # 整个 TL 数据模型 + ConnectionsManager 不混淆
--keep class org.telegram.messenger.*  { *; }   # MessagesController 等顶层类不混淆
+-keep class org.telegram.tgnet.**     { *; }   # 整个 TL 数据模型 + ConnectionsManager 不混淆（13.x 仍然保留）
+# 官方 13.2.0（2026-11）起删除了 -keep class org.telegram.messenger.* { *; }
+# Nagram XF 等分支仍保留 -keep class org.telegram.messenger.** { *; } 与 org.telegram.ui.**
 ```
 
-而 `org.telegram.ui.ChatActivity` / `ActionBar*` **会被混淆**。因此分层处理：
+所以：`org.telegram.tgnet.**`（TL 数据模型、`ConnectionsManager`、`RequestDelegate`、`SerializedData`）在**所有客户端**上名字稳定；`org.telegram.ui.ChatActivity` / `ActionBar*` 在**所有客户端**上都会被混淆；`org.telegram.messenger.*`（`MessageObject`、`MessagesController`、`UserConfig`）在分支版上稳定，但**官方版 13.2+ 已被混淆**——凡是依赖它的地方都有结构 / 持久化兜底：
+
+| 依赖 | 正常路径 | 官方 13.2+ 混淆后的兜底 |
+| --- | --- | --- |
+| `MessageObject.messageOwner`（取 `reactions`、`dialog_id`） | 按字段名读 | 遍历实例字段找 `org.telegram.tgnet.*` 且带 `id`/`message` 字段的对象（`ReactionCounter.ownerOf`）；`dialog_id` 缺失时由 `TLRPC.Message.peer_id`（`user_id` / `chat_id` / `channel_id`）推算 |
+| `UserConfig.selectedAccount` | 静态字段 | 读 Telegram 自己持久化的 `userconfing` 偏好文件里的 `selectedAccount`；再不行取 `ConnectionsManager.Instance[]` 中已初始化的账号下标 |
+| `MessagesController.getInstance(account).getInputPeer(dialogId)` | 静态 + 实例方法 | `PeerResolver` 从聊天界面（`ChatActivity`）自身的 `TLRPC.User` / `TLRPC.Chat` 字段构造 `TL_inputPeerUser` / `TL_inputPeerChat` / `TL_inputPeerChannel` / `TL_inputPeerSelf`（`access_hash` 取自 user/chat 对象） |
+
+因此分层处理：
 
 | 层 | 做法 | 稳定性 |
 | --- | --- | --- |
 | **数据层** | 直接反射读取保留原名：`TLRPC.Message.reactions` → `TL_messageReactions.results` → `ReactionCount.count` / `.reaction`，以及 `id` / `date` / `grouped_id` | 跨版本、跨 fork 稳定；每步另有结构兜底 |
-| **在线层** | `Class.forName("org.telegram.tgnet.TLRPC$TL_messages_getHistory")` 构造请求，按名字设 `peer / offset_id / add_offset / limit / max_id / hash`；`MessagesController.getInputPeer(dialogId)` 取 peer；`ConnectionsManager.getInstance(account).sendRequest(req, callback, flags)` 发送 | 类名、字段名、方法名全在 keep 规则内，跨版本稳定 |
+| **在线层** | `Class.forName("org.telegram.tgnet.TLRPC$TL_messages_getHistory")` 构造请求，按名字设 `peer / offset_id / add_offset / limit / max_id / hash`；peer 由 `MessagesController.getInputPeer(dialogId)` 或 `PeerResolver` 的结构兜底构造；`ConnectionsManager.getInstance(account).sendRequest(req, callback, flags)` 发送 | 协议层在 `tgnet` 包内，所有客户端都 keep；`messenger` 包的两处依赖有兜底 |
 | **回调** | `java.lang.reflect.Proxy` 动态实现宿主的 `RequestDelegate` 接口（无需编译期依赖宿主类），在 `run(response, error)` 里读 `messages.Messages.messages` 与 `count` | 接口被 `-keep` 明确保留 |
 | **本地库层** | 只读 `cache4.db`，运行时探测表/列，用宿主自己的 `TLdeserialize` 解 BLOB | 不依赖版本号、不依赖列顺序 |
-| **菜单层** | hook 框架 `PopupWindow.show*`，按 View 结构 + 锚点位置 + 聊天上下文定位三点菜单 | 不依赖混淆类名/资源 id |
+| **菜单层** | hook 框架 `PopupWindow.show*`（旧版）与 `ViewGroup.addView(View, int, LayoutParams)`（新版悬浮层），按 View 结构 + 位置 + 聊天上下文定位三点菜单 | 不依赖混淆类名/资源 id |
 | **UI 层** | 从 Activity 出发做**受限对象图扫描**（只下钻 `org.telegram.*` 及集合，深度 ≤5、对象数 ≤2500），找「元素为 `MessageObject` 的 `ArrayList`」 | 不依赖任何混淆后的类名 |
 | **跳转** | 按**方法签名指纹**找 `scrollToMessageId(int, int, boolean, int, boolean, int, ...)`：R8 改得了方法名，改不了参数类型 | 精确指纹 + 宽松兜底 |
 
@@ -132,20 +152,25 @@
 ## 安装
 
 1. 从 [Actions 的最新构建](../../actions) 或 [Releases](../../releases) 下载 `app-release.apk`（或 `app-debug.apk`）并安装。
-2. 在 **LSPosed**（或 Vector / LSPatch）里：模块 → 勾选「消息回应排行」→ 在作用域中勾选你的 Telegram 客户端 → **强制停止客户端并重新打开**。
+2. 在 **LSPosed 1.x / LSPosed 2.x / Vector 2.2 / LSPatch** 里：模块 → 勾选「消息回应排行」→ 在作用域中勾选你的 Telegram 客户端 → **强制停止客户端并重新打开**。
 3. 进入任意聊天/频道，点右上角 **⋮（三个点）** → 菜单里出现「**回应排行**」即可使用。
 
 模块设置页：LSPosed 模块列表中点开本模块（或打开「消息回应排行」应用图标）。
 
-**要求**：Android 8.1（API 26）+、Xposed API 82 的框架（LSPosed / LSPatch）。Vector 2.2 使用新 Xposed API 102，本模块暂未适配。
+**要求**：Android 8.1（API 26）+。同一份 APK 带**两个入口**：旧入口（`assets/xposed_init` → `HookEntry`，Xposed API 82）与新入口（`META-INF/xposed/java_init.list` → `ModernHookEntry`，libxposed API 102，`module.prop` 里 `targetApiVersion=102`）。libxposed 框架（Vector / LSPosed 2.x）只读 `META-INF/xposed/*` 走新入口，旧框架只读 `assets/xposed_init` 走旧入口，互不干扰。
+
+> **设置页与远程偏好**：libxposed 框架下，被注入进程用 `XposedInterface.getRemotePreferences("module_prefs")` 读取设置，这份数据在框架守护进程的数据库里、不是模块 App 的本地文件。所以设置页保存时会**双写**：本地 `SharedPreferences`（旧 API 82 路径读它）+ 通过 libxposed service（`XposedServiceHelper`，APK 里内置 `io.github.libxposed.service`，manifest 声明了 `XposedProvider`）写远程组；若保存时 service 尚未绑定，会在下次绑定时自动补推（首次从旧框架切到 Vector 时也会把本地已有设置迁移到远程）。
 
 ### 推荐作用域（`res/values/arrays.xml` / `core/Scope.java`）
 
 ```
 org.telegram.messenger / .web / .plus、tw.nekomimi.nekogram、uz.unnarsx.cherrygram、
-nu.gpu.nagram / .nagramx、xyz.nextalone.nagram、org.forkgram.messenger / .classic、
-it.belloworld.mercurygram、momo.gram、ir.ilmili.telegraph、ua.entaytion.entinygram
+nu.gpu.nagram / .nagramx、fork.risin42.nagramx（Nagram XF）、xyz.nextalone.nagram、
+org.forkgram.messenger / .classic、it.belloworld.mercurygram、momo.gram、
+ir.ilmili.telegraph、ua.entaytion.entinygram
 ```
+
+同一份名单同时出现在 `core/Scope.java`、`res/values/arrays.xml`（旧框架推荐作用域）与 `resources/META-INF/xposed/scope.list`（libxposed 作用域）。
 
 运行时还会再校验一次包名白名单，即使手动把作用域改大，模块也不会作用于其它应用。
 
@@ -185,10 +210,16 @@ it.belloworld.mercurygram、momo.gram、ir.ilmili.telegraph、ua.entaytion.entin
 1. `temurin` JDK 17 + Android SDK 35 / build-tools 35.0.0（使用 runner 自带 SDK）
 2. `./gradlew :app:testDebugUnitTest` —— 排序模式、排行过滤、仓库合并、在线分页规划 / 限流解析、副标题短文案的 JVM 单测
 3. `./gradlew :app:assembleDebug :app:assembleRelease` —— 产出两个可直接安装的 APK
-4. 校验产物存在且 `assets/xposed_init` 被打进 APK，上传 artifact（保留 30 天）
+4. 校验产物：`assets/xposed_init`（旧入口）、`META-INF/xposed/{java_init.list,module.prop,scope.list}`（新入口与作用域）、dex 里存在 `HookEntry` / `ModernHookEntry` / libxposed `XposedProvider`，上传 artifact（保留 30 天）
 5. 推送 `v*` 标签时自动创建 Release 并附上 APK
 
-构建只使用仓库自带的 `GITHUB_TOKEN`，**不需要任何 Personal Access Token / Secret**。Xposed API 82 已作为 `app/libs/api-82.jar` 随仓库提供（`compileOnly`），CI 不依赖外部 maven 源。
+构建只使用仓库自带的 `GITHUB_TOKEN`，**不需要任何 Personal Access Token / Secret**。两个 Xposed API 都以 jar 形式随仓库提供，CI 不依赖外部 maven 源：
+
+- `app/libs/api-82.jar` — 旧 Xposed API 82（`compileOnly`）
+- `app/libs/libxposed-api-102.jar` — `io.github.libxposed:api:102.0.0` AAR 里的 `classes.jar`（`compileOnly`，运行时由 libxposed 框架提供）
+- `app/libs/libxposed-service-102.jar` — `io.github.libxposed:service:102.0.0` AAR 里的 `classes.jar`（`implementation`，打进 APK；AAR 清单里的 `XposedProvider` 已在 `AndroidManifest.xml` 手动声明）
+
+> 用 jar 而不是直接依赖 Maven 上的 AAR：官方 102.0.0 的 AAR 声明了 `minCompileSdk=37`，而本项目仍用 `compileSdk 35`。
 
 本地构建：
 
@@ -206,13 +237,14 @@ export ANDROID_HOME=/path/to/android-sdk
 
 - **在线全量 = 服务器上账号有权读取的全部历史**。私密/受限频道、已删除消息、`messagesService` 服务消息、以及开启 TTL 的消息可能不计入；服务器 `count` 与实际收到的条数可能略有出入，此时会标注「结果不完整」。
 - **会触发 Telegram 的速率限制**：超大频道（数万条）可能需要数百个 `getHistory` 请求，遇到 `FLOOD_WAIT_x` 会解析限流并停止、保留已取到的部分，稍后可重新扫描（已并入的结果不会丢）。降低并发数可减少触发概率。
-- 在线扫描依赖 `TLRPC.TL_messages_getHistory` / `ConnectionsManager.sendRequest` / `RequestDelegate` / `MessagesController.getInputPeer` 这些被 keep 的接口。个别 fork 若大改网络层或混淆了这些类，会明确提示「在线不可用」并**自动保留本地库结果**。
-- 三点菜单注入依赖 `PopupWindow` 子类 + 结构判定。极少数 fork 若改用完全自绘菜单，可在模块设置里开启「悬浮入口按钮」。
+- 在线扫描依赖 `org.telegram.tgnet.**`（`TL_messages_getHistory` / `ConnectionsManager.sendRequest` / `RequestDelegate`）这些所有客户端都 keep 的接口；官方 13.2+ 混淆 `org.telegram.messenger.*` 后，账号与 InputPeer 改用 `OnlineReactionScanner` / `PeerResolver` 的兜底路径（`userconfing` 偏好 + `ConnectionsManager.Instance[]`；聊天界面字段里的 `TLRPC.User` / `TLRPC.Chat`）。若某个客户端仍对不上，会明确提示「在线不可用」并**自动保留本地库结果**。
+- 三点菜单注入靠框架方法（`PopupWindow.show*` / `ViewGroup.addView`）+ 结构判定，已覆盖旧版 PopupWindow 与 13.x 的悬浮层两种菜单。极少数 fork 若改用完全自绘菜单，可在模块设置里开启「悬浮入口按钮」。
 - 频道名下方的状态依赖能定位到官方标题区的副标题 View；找不到时**静默不显示状态**（不弹自造顶栏），排行/底栏/列表全部照常，完整统计仍在列表头部。
 - 结果列表仍是纯代码构建的 View：几何、字号、配色对齐官方搜索结果 cell，主色/蓝字/图标取自宿主资源或官方 ActionBar 背景色，但不逐像素复用官方 Drawable；左侧圆位显示排名序号而非头像。
 - 跳转依赖 `scrollToMessageId` 的签名指纹；若某个 fork 大改该方法，会提示「未找到跳转接口」，但排行与列表仍可用（长按可复制消息 ID）。
 - 若设备存储策略阻止只读打开 `cache4.db`，本地兜底会失败并提示，但在线全量不受影响。
-- 不适配 Vector 2.2 的 Xposed API 102；LSPosed / LSPatch 正常。
+- 已适配 libxposed API 102（Vector 2.2 / LSPosed 2.x）：现代框架下模块只走 `io.github.libxposed.api`，不会加载旧 `de.robv.android.xposed` 类（API 102 明令禁止）。旧框架（LSPosed 1.x / LSPatch）继续走旧入口。两边共用同一份代码（hook 引擎、日志、偏好读取均抽象为可插拔实现）。
+- 现代框架下设置改动写入框架远程偏好，被注入进程按 3 秒缓存刷新读取，无需每次改完都强停客户端；若通知不及时，强停重开仍然有效。
 - 修改客户端可能违反 Telegram 服务条款、存在账号风险；本项目仅供学习研究，使用前自行评估。
 
 ---
@@ -221,11 +253,13 @@ export ANDROID_HOME=/path/to/android-sdk
 
 ```
 app/src/main/java/io/github/fuoins/reactionsorter/
-├── HookEntry.java                 Xposed 入口（assets/xposed_init 声明）
+├── HookEntry.java                 旧入口：Xposed API 82（assets/xposed_init 声明）
+├── ModernHookEntry.java           新入口：libxposed API 102（META-INF/xposed/java_init.list 声明）
 ├── core/
 │   ├── Scope.java                 包名白名单
 │   ├── TelegramClasses.java       keep 规则下的稳定类名 + 结构兜底
-│   ├── ReactionCounter.java       反射提取 reactions 总数与明细（支持 MessageObject 与裸 TL Message）
+│   ├── ReactionCounter.java       反射提取 reactions 总数与明细（支持 MessageObject 与裸 TL Message，owner 结构兜底）
+│   ├── PeerResolver.java          InputPeer 构造：MessagesController 正常路径 + 聊天界面 TLRPC 对象结构兜底
 │   ├── MessageSnapshot.java       与 Android 无关的消息快照
 │   ├── ReactionRanker.java        纯 Java 排序模式 / 过滤 / 合并（可单测）
 │   ├── ReactionRepository.java    纯 Java 三源去重合并：窗口 / 在线 / 本地库（可单测）
@@ -236,17 +270,27 @@ app/src/main/java/io/github/fuoins/reactionsorter/
 │   ├── MessageDatabase.java       只读 cache4.db，动态探测表/列，分页扫描（即时兜底）
 │   └── ChatResolver.java          对象图结构发现 + 跳转方法签名指纹
 ├── hook/
+│   ├── HookEngine.java            hook 引擎抽象（Event / Listener / Handle）
+│   ├── LegacyHookEngine.java      API 82 实现（XposedBridge.hookMethod）
+│   ├── ModernHookEngine.java      API 102 实现（XposedInterface.hook(...).intercept(...)）
 │   ├── HostHook.java              Activity.onResume + 安装菜单 hook
-│   └── MenuEntry.java             hook PopupWindow.show*，结构定位并注入三点菜单项
+│   └── MenuEntry.java             hook PopupWindow.show* 与 ViewGroup.addView，结构定位并注入三点菜单项
+├── settings/
+│   ├── ModulePrefs.java           偏好 key / 默认值 / 缓存 + 可插拔 PrefsSource
+│   ├── LegacyPrefsSource.java     API 82：XSharedPreferences
+│   ├── ModernPrefsSource.java     API 102：XposedInterface.getRemotePreferences
+│   ├── ModuleApp.java             Application：XposedServiceHelper 监听，接 libxposed service
+│   ├── RemotePrefsSync.java       本地 SharedPreferences ↔ 远程偏好双写 / 迁移
+│   └── SettingsActivity.java      设置页
 ├── ui/
 │   ├── FloatingEntry.java          兼容回退悬浮入口（默认关）
 │   ├── HostTheme.java              复用官方配色、本地化文案与图标 drawable
 │   ├── ActionBarInfo.java          把状态写进官方 ActionBar 副标题（按签名 hook setText）
 │   └── RankingPanel.java           官方 44dp 底栏 / 以列表显示 / 两阶段扫描 / 官方样式结果列表
-├── settings/                      设置页与 XSharedPreferences
-└── util/                          日志与防御式反射工具
+└── util/                          日志（LogX + Legacy/Modern Sink）与防御式反射工具
+app/src/main/resources/META-INF/xposed/   module.prop / java_init.list / scope.list
 app/src/test/                       ReactionRanker / SortMode / ReactionRepository /
-                                   OnlineScanPlan / InfoText 的 JVM 单测
+                                   OnlineScanPlan / InfoText / Scope / ModulePrefs 的 JVM 单测
 ```
 
 ## 隐私

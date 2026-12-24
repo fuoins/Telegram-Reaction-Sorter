@@ -13,9 +13,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 
-import de.robv.android.xposed.XC_MethodHook;
-import de.robv.android.xposed.XposedBridge;
-
+import io.github.fuoins.reactionsorter.hook.HookEngine;
 import io.github.fuoins.reactionsorter.util.LogX;
 
 /**
@@ -32,7 +30,8 @@ import io.github.fuoins.reactionsorter.util.LogX;
  * <ol>
  *   <li>find the top title area and its lowest, left-most text view by structure;</li>
  *   <li>collect the {@code setText}-shaped methods from that view's class;</li>
- *   <li>{@link XposedBridge#hookMethod} them and replace the argument with our short
+ *   <li>hook them through the active {@link HookEngine} (legacy API 82 or libxposed API 102,
+ *       whichever entry point loaded the module) and replace the argument with our short
  *       status while the ranking panel is open.</li>
  * </ol>
  *
@@ -51,7 +50,7 @@ public final class ActionBarInfo {
     private static volatile CharSequence originalText;
     private static volatile int originalVisibility = View.GONE;
     private static volatile String info;
-    private static final List<XC_MethodHook.Unhook> HOOKS = new ArrayList<>();
+    private static final List<HookEngine.Handle> HOOKS = new ArrayList<>();
     private static final List<Method> SETTERS = new ArrayList<>();
     private static Method primarySetter;
     private static Method getter;
@@ -114,15 +113,20 @@ public final class ActionBarInfo {
             return false;
         }
 
-        XC_MethodHook callback = new XC_MethodHook() {
+        final HookEngine engine = HookEngine.active();
+        if (engine == null) {
+            LogX.i("no hook engine active; ranking status will not be shown");
+            return false;
+        }
+        HookEngine.Listener callback = new HookEngine.Listener() {
             @Override
-            protected void beforeHookedMethod(MethodHookParam param) {
+            public void before(HookEngine.Event event) {
                 try {
                     View t = targetRef == null ? null : targetRef.get();
                     String s = info;
-                    if (t != null && s != null && param.thisObject == t
-                            && param.args != null && param.args.length > 0) {
-                        param.args[0] = s;
+                    if (t != null && s != null && event.thisObject == t
+                            && event.args.length > 0) {
+                        event.args[0] = s;
                     }
                 } catch (Throwable ignored) {
                     // Never interfere with the host's own call.
@@ -131,7 +135,7 @@ public final class ActionBarInfo {
         };
         for (Method m : SETTERS) {
             try {
-                HOOKS.add(XposedBridge.hookMethod(m, callback));
+                HOOKS.add(engine.hook(m, callback));
             } catch (Throwable t) {
                 LogX.d("cannot hook subtitle setter: " + t);
             }
@@ -182,7 +186,7 @@ public final class ActionBarInfo {
                 // best effort
             }
         }
-        for (XC_MethodHook.Unhook h : HOOKS) {
+        for (HookEngine.Handle h : HOOKS) {
             try {
                 h.unhook();
             } catch (Throwable ignored) {

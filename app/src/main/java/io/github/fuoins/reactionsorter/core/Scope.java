@@ -15,6 +15,7 @@ public final class Scope {
             "uz.unnarsx.cherrygram",
             "nu.gpu.nagram",
             "nu.gpu.nagramx",
+            "fork.risin42.nagramx",
             "xyz.nextalone.nagram",
             "org.forkgram.messenger",
             "org.forkgram.classic",
