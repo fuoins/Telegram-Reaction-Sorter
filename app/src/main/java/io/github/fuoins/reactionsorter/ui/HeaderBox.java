@@ -110,6 +110,8 @@ public final class HeaderBox {
 
     private boolean scanning;
     private boolean destroyed;
+    /** Label shown when no scan is running: "全量扫描" or "继续扫描" (partial result saved). */
+    private CharSequence idleLabel = "全量扫描";
     private int lastLeft = -1, lastTop = -1, lastWidth = -1;
 
     private HeaderBox(Activity activity, Area area, HostTheme theme, final Listener listener) {
@@ -220,11 +222,18 @@ public final class HeaderBox {
         subView.setText(sub == null ? "" : sub);
     }
 
-    /** Switches the right-hand button between "全量扫描" and "停止扫描". */
+    /** Sets what the right-hand button says while no scan is running ("全量扫描" / "继续扫描"). */
+    public void setScanLabel(CharSequence label) {
+        if (destroyed) return;
+        idleLabel = label == null || label.length() == 0 ? "全量扫描" : label;
+        if (!scanning) scanView.setText(idleLabel);
+    }
+
+    /** Switches the right-hand button between the idle label and "停止扫描". */
     public void setScanning(boolean value) {
         if (destroyed) return;
         scanning = value;
-        scanView.setText(value ? "停止扫描" : "全量扫描");
+        scanView.setText(value ? "停止扫描" : idleLabel);
     }
 
     public boolean isScanning() {

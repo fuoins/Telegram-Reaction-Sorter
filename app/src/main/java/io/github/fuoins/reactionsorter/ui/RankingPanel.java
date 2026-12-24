@@ -33,6 +33,7 @@ import java.util.ArrayList;
 import java.util.Date;
 import java.util.List;
 import java.util.Locale;
+import java.util.Set;
 
 import io.github.fuoins.reactionsorter.core.ChatResolver;
 import io.github.fuoins.reactionsorter.core.MessageDatabase;
@@ -41,6 +42,7 @@ import io.github.fuoins.reactionsorter.core.OnlineReactionScanner;
 import io.github.fuoins.reactionsorter.core.ReactionCounter;
 import io.github.fuoins.reactionsorter.core.ReactionRanker;
 import io.github.fuoins.reactionsorter.core.ReactionRepository;
+import io.github.fuoins.reactionsorter.core.ScanStore;
 import io.github.fuoins.reactionsorter.hook.HookEngine;
 import io.github.fuoins.reactionsorter.settings.ModulePrefs;
 import io.github.fuoins.reactionsorter.util.LogX;
@@ -83,7 +85,7 @@ public final class RankingPanel {
     };
     private static final String[] MODE_SHORT = {"回应 ↓", "回应 ↑"};
 
-    /** In-memory only; never written to disk. */
+    /** In-memory cache of scan results; {@link ScanStore} mirrors it to a private file. */
     private static final ReactionRepository REPO = new ReactionRepository();
     private static final Handler MAIN = new Handler(Looper.getMainLooper());
     private static volatile ScanTask ACTIVE_SCAN;
@@ -172,6 +174,26 @@ public final class RankingPanel {
             s.dialogId = handle.dialogId();
             REPO.putUi(s.dialogId, s.uiSnapshots);
 
+            // What was downloaded by an earlier scan of this chat is saved on disk
+            // (files/reaction_sorter/scan_<id>.bin): restore it so closing the app or
+            // leaving the chat never throws the results / the paging progress away.
+            Context appCtx = activity.getApplicationContext();
+            if (!REPO.hasFullScan(s.dialogId)) {
+                try {
+                    ScanStore.State saved = ScanStore.load(
+                            ScanStore.fileFor(appCtx.getFilesDir(), s.dialogId));
+                    if (saved != null) {
+                        REPO.restoreOnline(s.dialogId, saved.snapshots, saved.serverTotal,
+                                saved.anchorId, saved.doneOffsets);
+                        LogX.i("restored saved scan: " + saved.snapshots.size()
+                                + " snapshots, anchor=" + saved.anchorId
+                                + ", done=" + saved.doneOffsets.size());
+                    }
+                } catch (Throwable t) {
+                    LogX.d("cannot restore saved scan: " + t);
+                }
+            }
+
             HeaderBox.Area area = HeaderBox.findArea(activity);
             s.theme = HostTheme.from(activity, area.themeAnchor());
 
@@ -183,9 +205,9 @@ public final class RankingPanel {
                     + ", night=" + s.theme.night);
 
             // Entering the panel never starts a scan on its own: the ranking is built from
-            // what is already known (a previous full scan kept in memory for this chat, plus
-            // the messages currently on screen). The user starts a scan with the visible
-            // "全量扫描" button (or the overflow menu) when they want fresh server data.
+            // what is already known (a previous scan kept in memory / restored from disk for
+            // this chat, plus the messages currently on screen). The user starts a scan with
+            // the visible button (or the overflow menu) when they want fresh server data.
             if (REPO.hasFullScan(s.dialogId)) {
                 s.windowOnly = false;
                 s.serverTotal = REPO.serverTotal(s.dialogId);
@@ -455,6 +477,7 @@ public final class RankingPanel {
         if (s.header != null) {
             String[] lines = headerLines(s, sum);
             s.header.setLines(lines[0], lines[1]);
+            s.header.setScanLabel(hasResumable(s) ? "继续扫描" : "全量扫描");
             s.header.setScanning(s.scanning);
         }
 
@@ -542,26 +565,22 @@ public final class RankingPanel {
     }
 
     private static void showMore(final Session s) {
+        boolean resume = hasResumable(s);
         List<String> items = new ArrayList<>();
-        items.add("重新扫描（服务器全量 + 本地库）");
-        items.add(s.scanning ? "停止当前扫描" : "仅重新扫描本地消息库");
+        items.add(resume ? "继续扫描（只补未扫完的页面）" : "全量扫描（服务器全量 + 本地库）");
+        items.add(s.scanning ? "停止当前扫描" : "清空已保存结果，重新扫描");
         items.add(s.windowOnly ? "切换到全量" : "仅当前窗口");
         items.add("关闭排行");
         new AlertDialog.Builder(s.activity)
                 .setTitle("回应排行")
                 .setItems(items.toArray(new CharSequence[0]), (dialog, which) -> {
                     String picked = items.get(which);
-                    if (picked.startsWith("重新扫描（")) {
-                        startFullRescan(s);
+                    if (picked.startsWith("继续扫描") || picked.startsWith("全量扫描")) {
+                        startScan(s);
                     } else if (picked.startsWith("停止当前扫描")) {
                         stopScan(s);
-                    } else if (picked.startsWith("仅重新扫描")) {
-                        s.windowOnly = false;
-                        s.serverTotal = 0;
-                        s.onlineFetched = 0;
-                        s.problem = "";
-                        refresh(s);
-                        startScan(s);
+                    } else if (picked.startsWith("清空已保存结果")) {
+                        clearAndRescan(s);
                     } else if (picked.startsWith("切换到全量") || picked.startsWith("仅当前窗口")) {
                         s.windowOnly = !s.windowOnly;
                         s.currentIndex = 0;
@@ -591,59 +610,89 @@ public final class RankingPanel {
     }
 
     /**
-     * Two lines for the box over the channel name:
+     * Two lines for the box over the channel name — deliberately short so nothing is cut
+     * off with "…" in the narrow box (the "回应排行" title is gone, the user knows what
+     * they opened):
      * <ul>
-     *   <li>{@code main} — {回应排行 · 1234 条 · 最高 67} (or the live scan progress);</li>
-     *   <li>{@code sub} — {有回应 456 · 合计 7890 · 已扫 300/500} plus any stop/error hint.</li>
+     *   <li>{@code main} — {@code 888 条 · 最高 281}; while scanning {@code 扫描中 300/888};
+     *       after an interrupted scan {@code 已扫 300/888 · 最高 281}; window only
+     *       {@code 仅窗口 888 条 · 最高 281};</li>
+     *   <li>{@code sub} — {@code 未完成 · 93 有回应 · 合计 6592} (problem words are
+     *       abbreviated; they stay a prefix and never replace the numbers).</li>
      * </ul>
-     * The stats always stay visible; a problem such as "扫描已停止" is only a prefix of the
-     * detail line instead of replacing everything (the 0.6.1 box showed nothing else).
      */
     private static String[] headerLines(Session s, ReactionRanker.Summary sum) {
         int server = s.serverTotal > 0 ? s.serverTotal : REPO.serverTotal(s.dialogId);
         int fetched = Math.max(s.onlineFetched, REPO.onlineCount(s.dialogId));
         boolean problem = s.problem != null && !s.problem.isEmpty();
+        boolean partial = !s.windowOnly && server > 0 && fetched < server;
 
-        StringBuilder main = new StringBuilder("回应排行");
+        StringBuilder main = new StringBuilder();
         if (s.scanning) {
-            main.append(" · 扫描中");
+            main.append("扫描中");
             if (server > 0) {
-                main.append(" ").append(Math.min(fetched, server)).append("/").append(server);
+                main.append(' ').append(Math.min(fetched, server)).append('/').append(server);
             } else if (sum.totalMessages > 0) {
-                main.append(" ").append(sum.totalMessages).append(" 条");
+                main.append(' ').append(sum.totalMessages).append(" 条");
             }
-            String sub = "已取 " + sum.totalMessages + " 条 · 有回应 " + sum.reactedMessages
-                    + " · 最高 " + sum.maxReactions;
-            return new String[]{main.toString(), sub};
+        } else if (s.windowOnly) {
+            main.append("仅窗口 ");
+            if (sum.totalMessages > 0) {
+                main.append(sum.totalMessages).append(" 条");
+            } else {
+                main.append("暂无数据");
+            }
+        } else if (partial) {
+            main.append("已扫 ").append(fetched).append('/').append(server);
+        } else if (sum.totalMessages > 0) {
+            main.append(sum.totalMessages).append(" 条");
+        } else {
+            main.append("暂无数据");
         }
-
-        if (sum.totalMessages > 0) main.append(" · ").append(sum.totalMessages).append(" 条");
-        if (sum.maxReactions > 0) main.append(" · 最高 ").append(sum.maxReactions);
+        if (!s.scanning && sum.maxReactions > 0) {
+            main.append(" · 最高 ").append(sum.maxReactions);
+        }
 
         StringBuilder sub = new StringBuilder();
-        if (problem) sub.append(s.problem).append(" · ");
-        sub.append("有回应 ").append(sum.reactedMessages)
-                .append(" · 合计 ").append(sum.totalReactions);
-        if (s.windowOnly) {
-            sub.append(" · 仅窗口");
-        } else if (server > 0) {
-            if (fetched >= server) sub.append(" · 全量 ").append(server).append(" 条");
-            else sub.append(" · 已扫 ").append(fetched).append("/").append(server);
-        } else if (!REPO.hasFullScan(s.dialogId) && !problem) {
-            sub.append(" · 仅窗口");
-        }
+        if (problem) sub.append(shortProblem(s.problem)).append(" · ");
+        sub.append(sum.reactedMessages).append(" 有回应 · 合计 ").append(sum.totalReactions);
         return new String[]{main.toString(), sub.toString()};
     }
 
-    /** The "全量扫描 / 停止扫描" button in the header box. */
+    /** Compact forms of the problem hints so the second line stays inside the box. */
+    private static String shortProblem(String problem) {
+        if (problem == null) return "";
+        switch (problem) {
+            case "结果不完整": return "未完成";
+            case "扫描已停止": return "已停止";
+            case "服务器限流": return "限流";
+            case "在线不可用": return "无在线";
+            case "仅本地缓存": return "仅本地";
+            case "未识别聊天": return "无聊天";
+            case "在线扫描失败": return "扫描失败";
+            default: return problem;
+        }
+    }
+
+    /** True when a partial scan of this chat can be picked up where it stopped. */
+    private static boolean hasResumable(Session s) {
+        int server = s.serverTotal > 0 ? s.serverTotal : REPO.serverTotal(s.dialogId);
+        int fetched = Math.max(s.onlineFetched, REPO.onlineCount(s.dialogId));
+        return server > 0 && fetched < server && !REPO.doneOffsets(s.dialogId).isEmpty();
+    }
+
+    /** The "全量扫描 / 继续扫描 / 停止扫描" button in the header box. */
     private static void onScanButton(Session s) {
         if (CURRENT != s) return;
         if (s.scanning) {
             stopScan(s);
             return;
         }
-        startFullRescan(s);
-        Toast.makeText(s.activity, "开始全量扫描（服务器全部消息 + 本地库）",
+        boolean resume = hasResumable(s);
+        startScan(s);
+        Toast.makeText(s.activity,
+                resume ? "继续扫描：已保留上次结果，只补未扫完的页面"
+                        : "开始全量扫描（服务器全部消息 + 本地库）",
                 Toast.LENGTH_SHORT).show();
     }
 
@@ -651,12 +700,16 @@ public final class RankingPanel {
         cancelActiveScan();
         s.scanning = false;
         s.problem = "扫描已停止";
-        s.detail = "已停止扫描，保留当前结果。";
+        s.detail = "已停止扫描，已取到的结果已保存，点「继续扫描」可接着补。";
         refresh(s);
     }
 
-    /** Clears the cached results of this chat and restarts a full (server + local) scan. */
-    private static void startFullRescan(Session s) {
+    /**
+     * Throws away everything saved for this chat (memory + the private file) and starts
+     * over from the newest page. Only the ⋮ menu offers this — the plain scan button
+     * resumes instead, so an interrupted scan never restarts from zero.
+     */
+    private static void clearAndRescan(Session s) {
         s.windowOnly = false;
         s.currentIndex = 0;
         s.serverTotal = 0;
@@ -664,6 +717,12 @@ public final class RankingPanel {
         s.problem = "";
         REPO.clear(s.dialogId);
         REPO.putUi(s.dialogId, s.uiSnapshots);
+        try {
+            ScanStore.delete(ScanStore.fileFor(
+                    s.activity.getApplicationContext().getFilesDir(), s.dialogId));
+        } catch (Throwable t) {
+            LogX.d("cannot delete saved scan: " + t);
+        }
         refresh(s);
         startScan(s);
     }
@@ -832,9 +891,14 @@ public final class RankingPanel {
      *   <li>Server history via {@code messages.getHistory} — the actual complete chat.
      *       Results stream in wave by wave and refresh the ranking progressively.</li>
      * </ol>
+     * A scan never wipes what is already known: an interrupted one (timeout, flood wait,
+     * 停止扫描, app killed) is resumed — only the add_offset pages still missing are
+     * requested — and the progress is mirrored to {@link ScanStore} so it survives the
+     * process.
      */
     private static void startScan(final Session s) {
         cancelActiveScan();
+        s.windowOnly = false;
         final ScanTask task = new ScanTask(s);
         ACTIVE_SCAN = task;
         s.scanning = true;
@@ -842,8 +906,7 @@ public final class RankingPanel {
         s.detail = s.onlineEnabled
                 ? "正在读取服务器上的全部消息回应（只取元数据，不下载图片视频）…"
                 : "正在扫描本地消息库…";
-        updateStatusViews(s, ReactionRanker.summarize(
-                s.windowOnly ? s.uiSnapshots : REPO.merged(s.dialogId)));
+        updateStatusViews(s, ReactionRanker.summarize(REPO.merged(s.dialogId)));
         new Thread(task, "ReactionSorter-scan").start();
     }
 
@@ -851,6 +914,21 @@ public final class RankingPanel {
         ScanTask task = ACTIVE_SCAN;
         if (task != null) task.cancelled = true;
         ACTIVE_SCAN = null;
+    }
+
+    /** Mirrors the online scan of this chat (snapshots + paging progress) to a private file. */
+    private static void saveScan(Context appContext, long dialogId) {
+        if (appContext == null || dialogId == 0) return;
+        try {
+            ScanStore.State state = new ScanStore.State(
+                    REPO.onlineAnchor(dialogId), REPO.serverTotal(dialogId),
+                    REPO.doneOffsets(dialogId), REPO.onlineSnapshots(dialogId));
+            if (!ScanStore.save(ScanStore.fileFor(appContext.getFilesDir(), dialogId), state)) {
+                LogX.d("cannot save scan state for dialog " + dialogId);
+            }
+        } catch (Throwable t) {
+            LogX.d("cannot save scan state: " + t);
+        }
     }
 
     private static final class ScanTask implements Runnable {
@@ -899,6 +977,9 @@ public final class RankingPanel {
                 }
             }
 
+            final long dialogId = s.dialogId;
+            final Context appCtx = s.activity.getApplicationContext();
+
             // ---- stage 2: server-side full history ----------------------------------
             if (!s.onlineEnabled) {
                 MAIN.post(() -> {
@@ -911,7 +992,7 @@ public final class RankingPanel {
                 });
                 return;
             }
-            if (s.dialogId == 0) {
+            if (dialogId == 0) {
                 MAIN.post(() -> {
                     if (stopped()) return;
                     s.scanning = false;
@@ -922,19 +1003,44 @@ public final class RankingPanel {
                 return;
             }
 
+            // Resume state: pages already fetched for this anchor are skipped, so an
+            // interrupted scan continues instead of starting over. A scan that finished
+            // last time is re-done from scratch so reacted counts are refreshed.
+            final Set<Integer> done = REPO.doneOffsets(dialogId);
+            final int onlineHave = REPO.onlineCount(dialogId);
+            final int knownServer = Math.max(s.serverTotal, REPO.serverTotal(dialogId));
+            final boolean complete = knownServer > 0 && onlineHave >= knownServer;
+            final OnlineReactionScanner.Resume resume = complete || done.isEmpty()
+                    ? null
+                    : new OnlineReactionScanner.Resume(
+                            REPO.onlineAnchor(dialogId), onlineHave, done);
+            final long[] lastSave = {0L};
+
             OnlineReactionScanner.Result online;
             try {
                 online = OnlineReactionScanner.scan(
-                        s.loader, s.handle.fragment(), s.activity.getApplicationContext(),
-                        s.dialogId, s.scanLimit, s.onlineConcurrency,
+                        s.loader, s.handle.fragment(), appCtx,
+                        dialogId, s.scanLimit, s.onlineConcurrency,
+                        resume,
+                        (anchorId, total, offsets) -> {
+                            REPO.setOnlineAnchor(dialogId, anchorId);
+                            REPO.setDoneOffsets(dialogId, offsets);
+                            long now = System.currentTimeMillis();
+                            // Saving walks every snapshot, so throttle it while waves fly by;
+                            // the final save after the scan (or on cancel) always runs.
+                            if (now - lastSave[0] > 4000) {
+                                lastSave[0] = now;
+                                saveScan(appCtx, dialogId);
+                            }
+                        },
                         () -> stopped(),
                         (incremental, fetched, total, reacted, hint) -> {
                             if (stopped()) return false;
-                            REPO.mergeOnline(s.dialogId, incremental, total);
+                            REPO.mergeOnline(dialogId, incremental, total);
                             MAIN.post(() -> {
                                 if (stopped()) return;
                                 s.serverTotal = Math.max(s.serverTotal, total);
-                                s.onlineFetched = Math.max(s.onlineFetched, fetched);
+                                s.onlineFetched = REPO.onlineCount(dialogId);
                                 s.detail = hint;
                                 refresh(s);
                             });
@@ -944,6 +1050,8 @@ public final class RankingPanel {
                 LogX.e("online reaction scan crashed", t);
                 online = null;
             }
+            // Save even when the panel was closed mid-scan: the partial result stays usable.
+            saveScan(appCtx, dialogId);
 
             final OnlineReactionScanner.Result r = online;
             MAIN.post(() -> {
@@ -953,9 +1061,9 @@ public final class RankingPanel {
                     s.problem = "在线扫描失败";
                     s.detail = "在线扫描异常，已保留本地库结果；详见 Xposed 日志。";
                 } else {
-                    REPO.mergeOnline(s.dialogId, r.snapshots, r.serverTotal);
+                    REPO.mergeOnline(dialogId, r.snapshots, r.serverTotal);
                     if (r.serverTotal > 0) s.serverTotal = r.serverTotal;
-                    s.onlineFetched = Math.max(s.onlineFetched, r.fetched);
+                    s.onlineFetched = REPO.onlineCount(dialogId);
                     s.detail = r.detail;
                     if (!r.success()) {
                         s.problem = "在线不可用";
@@ -971,6 +1079,7 @@ public final class RankingPanel {
             });
         }
     }
+
 
     // ------------------------------------------------------- official-style cell ---
 

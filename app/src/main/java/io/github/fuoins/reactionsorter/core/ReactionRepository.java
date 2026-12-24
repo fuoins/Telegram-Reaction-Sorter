@@ -3,8 +3,10 @@ package io.github.fuoins.reactionsorter.core;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 /**
  * In-memory accumulator of reaction snapshots for one chat. Framework-free so its merge
@@ -22,7 +24,9 @@ import java.util.Map;
  * </ul>
  *
  * <p>Merging keeps every distinct message id; the freshest source wins for ids present in
- * several sources. Nothing is written to disk — chat content never leaves the host process.
+ * several sources. The online paging progress (the max-id anchor and the {@code add_offset}
+ * pages already fetched) is tracked too so an interrupted scan can be resumed instead of
+ * starting over; {@link ScanStore} persists that state to a private file on disk.
  */
 public final class ReactionRepository {
 
@@ -34,6 +38,10 @@ public final class ReactionRepository {
     private final Map<Long, Map<Integer, MessageSnapshot>> online = new HashMap<>();
     private final Map<Long, Integer> scannedRows = new HashMap<>();
     private final Map<Long, Integer> serverTotals = new HashMap<>();
+    /** Newest message id the current online scan is anchored on (page boundaries depend on it). */
+    private final Map<Long, Integer> onlineAnchors = new HashMap<>();
+    /** {@code add_offset} pages already fetched successfully for the current anchor. */
+    private final Map<Long, Set<Integer>> doneOffsets = new HashMap<>();
 
     /** Replace the live UI window for this chat. */
     public synchronized void putUi(long dialogId, Collection<MessageSnapshot> snapshots) {
@@ -125,6 +133,8 @@ public final class ReactionRepository {
         online.remove(dialogId);
         scannedRows.remove(dialogId);
         serverTotals.remove(dialogId);
+        onlineAnchors.remove(dialogId);
+        doneOffsets.remove(dialogId);
     }
 
     public synchronized void clearAll() {
@@ -133,6 +143,49 @@ public final class ReactionRepository {
         online.clear();
         scannedRows.clear();
         serverTotals.clear();
+        onlineAnchors.clear();
+        doneOffsets.clear();
+    }
+
+    // ------------------------------------------------------- paging progress ---
+
+    /** Newest message id the current online scan is anchored on; 0 when unknown. */
+    public synchronized int onlineAnchor(long dialogId) {
+        return onlineAnchors.getOrDefault(dialogId, 0);
+    }
+
+    public synchronized void setOnlineAnchor(long dialogId, int anchorId) {
+        if (anchorId > 0) onlineAnchors.put(dialogId, anchorId);
+        else onlineAnchors.remove(dialogId);
+    }
+
+    /** Copy of the {@code add_offset} pages already complete for the current anchor. */
+    public synchronized Set<Integer> doneOffsets(long dialogId) {
+        Set<Integer> values = doneOffsets.get(dialogId);
+        return values == null ? new HashSet<Integer>() : new HashSet<>(values);
+    }
+
+    public synchronized void setDoneOffsets(long dialogId, Collection<Integer> offsets) {
+        if (offsets == null || offsets.isEmpty()) {
+            doneOffsets.remove(dialogId);
+            return;
+        }
+        doneOffsets.put(dialogId, new HashSet<>(offsets));
+    }
+
+    /** Snapshot of everything the online scan has collected for this chat. */
+    public synchronized List<MessageSnapshot> onlineSnapshots(long dialogId) {
+        Map<Integer, MessageSnapshot> values = online.get(dialogId);
+        return values == null ? new ArrayList<MessageSnapshot>() : new ArrayList<>(values.values());
+    }
+
+    /** Restores a persisted scan (snapshots + paging progress) into this repository. */
+    public synchronized void restoreOnline(long dialogId, Collection<MessageSnapshot> snapshots,
+                                           int serverTotal, int anchorId,
+                                           Collection<Integer> offsets) {
+        if (snapshots != null && !snapshots.isEmpty()) mergeOnline(dialogId, snapshots, serverTotal);
+        setOnlineAnchor(dialogId, anchorId);
+        setDoneOffsets(dialogId, offsets);
     }
 
     private static void absorb(Map<Integer, MessageSnapshot> target,

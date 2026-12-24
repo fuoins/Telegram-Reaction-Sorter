@@ -175,4 +175,45 @@ public class ReactionRepositoryTest {
         assertEquals(0, repo.onlineCount(DIALOG));
         assertEquals(0, repo.serverTotal(DIALOG));
     }
+
+    @Test
+    public void pagingProgressIsKeptPerDialogAndHandedOutAsCopy() {
+        ReactionRepository repo = new ReactionRepository();
+        repo.setOnlineAnchor(DIALOG, 500);
+        repo.setDoneOffsets(DIALOG, Arrays.asList(0, 100, 200));
+
+        assertEquals(500, repo.onlineAnchor(DIALOG));
+        assertEquals(new java.util.HashSet<>(Arrays.asList(0, 100, 200)),
+                repo.doneOffsets(DIALOG));
+
+        // The returned set is a copy: mutating it must not change the repository.
+        repo.doneOffsets(DIALOG).add(300);
+        assertFalse(repo.doneOffsets(DIALOG).contains(300));
+    }
+
+    @Test
+    public void restoreOnlineBringsSnapshotsAndProgressBack() {
+        ReactionRepository repo = new ReactionRepository();
+        repo.restoreOnline(DIALOG, Arrays.asList(msg(1, 5), msg(2, 6)), 888, 900,
+                Arrays.asList(0, 100));
+
+        assertEquals(2, repo.onlineCount(DIALOG));
+        assertEquals(888, repo.serverTotal(DIALOG));
+        assertEquals(900, repo.onlineAnchor(DIALOG));
+        assertTrue(repo.doneOffsets(DIALOG).contains(100));
+        assertEquals(2, repo.merged(DIALOG).size());
+        assertTrue(repo.hasFullScan(DIALOG));
+    }
+
+    @Test
+    public void clearAlsoDropsPagingProgress() {
+        ReactionRepository repo = new ReactionRepository();
+        repo.setOnlineAnchor(DIALOG, 500);
+        repo.setDoneOffsets(DIALOG, Arrays.asList(0, 100));
+
+        repo.clear(DIALOG);
+
+        assertEquals(0, repo.onlineAnchor(DIALOG));
+        assertTrue(repo.doneOffsets(DIALOG).isEmpty());
+    }
 }
